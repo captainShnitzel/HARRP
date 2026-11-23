@@ -1,5 +1,7 @@
-//HARRP V2.0 Teensy 4.1 FreeRTOS control software v1.06
-// Software-only motion pipeline. DO NOT enable motors until hardware validation.
+// HARRP V2.0 Teensy 4.1 FreeRTOS control software v1.07
+// Seven-DOF kinematics and Dynamixel interface.
+// Hardware motor transmission remains disabled.
+
 #include <Arduino.h>
 #include <math.h>
 
@@ -92,6 +94,17 @@ constexpr float JOINT_MAX_ACCEL_RAD_S2[7] =
 // - inverse kinematics
 // - Dynamixel communication
 constexpr bool ENABLE_MOTOR_TRANSMISSION = false;
+
+constexpr bool ARM_MOTOR_MAP_CONFIGURED = false;
+
+// Preliminary serial configuration.
+// Restored from original HARRP V1 hardware interface.
+constexpr int DXL_DIR_PIN = 28;
+constexpr uint32_t DXL_BAUD = 3000000;
+
+// Initial feedback polling rate: 20 Hz.
+constexpr uint32_t MOTOR_FEEDBACK_PERIOD_MS = 50;
+
 }
 
 // ============================================================
@@ -263,6 +276,14 @@ SystemStatus systemStatus{
 // ============================================================
 
 void safetyTask(void* parameter);
+
+namespace ArmBus
+{
+    bool initialize();
+    bool readFeedback(JointState& state);
+    bool writePositions(const JointCommand& command);
+}
+
 void controlTask(void* parameter);
 void trajectoryTask(void* parameter);
 void motorTask(void* parameter);
@@ -928,19 +949,70 @@ void trajectoryTask(void*)
     }
 }
 
+
 void motorTask(void*)
 {
-    TickType_t previousWakeTime =
-        xTaskGetTickCount();
+    TickType_t previousWakeTime = xTaskGetTickCount();
+
+    bool busStartAttempted = false;
+    bool busReady = false;
+
+    uint32_t lastFeedbackReadMs = 0;
 
     uint8_t consecutiveCommunicationFailures = 0;
+    uint8_t consecutiveFeedbackFailures = 0;
 
     while (true)
     {
         const uint32_t nowMs = millis();
+
         motorHeartbeatMs = nowMs;
         ++motorLoopCount;
 
+        // Initialize the verified motor configuration once.
+        // This does not enable motor torque.
+        if (!busStartAttempted &&
+            Config::ARM_MOTOR_MAP_CONFIGURED)
+        {
+            busStartAttempted = true;
+            busReady = ArmBus::initialize();
+
+            if (!busReady)
+            {
+                raiseFault(
+                    FaultCode::MotorCommunicationFailure
+                );
+            }
+        }
+
+        // Read real joint positions and velocities.
+        if (
+            busReady &&
+            (uint32_t)(nowMs - lastFeedbackReadMs) >=
+                Config::MOTOR_FEEDBACK_PERIOD_MS
+        )
+        {
+            lastFeedbackReadMs = nowMs;
+
+            JointState measured{};
+
+            if (
+                ArmBus::readFeedback(measured) &&
+                publishJointState(measured)
+            )
+            {
+                consecutiveFeedbackFailures = 0;
+            }
+            else
+            {
+                if (++consecutiveFeedbackFailures >= 3)
+                {
+                    raiseFault(FaultCode::JointStateTimeout);
+                }
+            }
+        }
+
+        // Read the latest intermediate trajectory command.
         JointCommand command{};
 
         const bool commandAvailable =
@@ -952,7 +1024,7 @@ void motorTask(void*)
 
         if (
             commandAvailable &&
-            movementPermitted(command, nowMs)
+            movementPermitted(command, millis())
         )
         {
             if (sendJointCommandToMotors(command))
@@ -963,34 +1035,26 @@ void motorTask(void*)
             {
                 ++consecutiveCommunicationFailures;
 
-                if (
-                    consecutiveCommunicationFailures >= 3
-                )
+                if (consecutiveCommunicationFailures >= 3)
                 {
                     raiseFault(
-                        FaultCode::
-                            MotorCommunicationFailure
+                        FaultCode::MotorCommunicationFailure
                     );
                 }
             }
         }
         else
-{
-    consecutiveCommunicationFailures = 0;
+        {
+            consecutiveCommunicationFailures = 0;
 
-    const RobotState state =
-        getSystemStatus().state;
+            const RobotState state =
+                getSystemStatus().state;
 
-    /*
-     * While Active, a temporary target/command mismatch simply
-     * prevents transmission for this cycle. It must not invoke
-     * the policy intended for Hold, Fault, or Idle.
-     */
-    if (state != RobotState::Active)
-    {
-        applyNonActiveMotorPolicy(state);
-    }
-}
+            if (state != RobotState::Active)
+            {
+                applyNonActiveMotorPolicy(state);
+            }
+        }
 
         vTaskDelayUntil(
             &previousWakeTime,
@@ -998,6 +1062,7 @@ void motorTask(void*)
         );
     }
 }
+
 
 void diagnosticTask(void*)
 {
@@ -1938,30 +2003,686 @@ bool runTrajectoryMathSelfTest()
     return fabsf(axis.positionRad + 0.5f) < 0.002f;
 }
 
-bool calculateInverseKinematics(const TargetPose& target, const JointState& measuredState, JointGoal& goal)
+namespace ArmKinematics
 {
-    (void)target;
-    (void)measuredState;
+    struct ScrewAxis
+    {
+        Vector3 point;
+        Vector3 axis;
+    };
 
-    goal = {};
+    // All points and axes are expressed in the robot
+    // base frame when q1...q7 = 0.
+    //
+    // THESE ARE PLACEHOLDERS, NOT HARRP GEOMETRY.
 
-    // Real 7-DOF IK requires verified V2 joint axes,
-    // link transforms, zero offsets and joint limits.
+    constexpr ScrewAxis joints[7] = {
+        {{0,0,0}, {0,0,0}},
+        {{0,0,0}, {0,0,0}},
+        {{0,0,0}, {0,0,0}},
+        {{0,0,0}, {0,0,0}},
+        {{0,0,0}, {0,0,0}},
+        {{0,0,0}, {0,0,0}},
+        {{0,0,0}, {0,0,0}}
+    };
 
-    return false;
+    constexpr Vector3 homeToolPosition{0,0,0};
+    constexpr Quaternion homeToolOrientation{1,0,0,0};
+
+    struct State
+    {
+        Vector3 position;
+        Quaternion orientation;
+        Vector3 jointPoint[7];
+        Vector3 jointAxis[7];
+    };
+
+    inline Vector3 add(Vector3 a, Vector3 b)
+    {
+        return {a.x+b.x, a.y+b.y, a.z+b.z};
+    }
+
+    inline Vector3 sub(Vector3 a, Vector3 b)
+    {
+        return {a.x-b.x, a.y-b.y, a.z-b.z};
+    }
+
+    inline Vector3 mul(Vector3 a, float s)
+    {
+        return {a.x*s, a.y*s, a.z*s};
+    }
+
+    inline float dot(Vector3 a, Vector3 b)
+    {
+        return a.x*b.x + a.y*b.y + a.z*b.z;
+    }
+
+    inline Vector3 cross(Vector3 a, Vector3 b)
+    {
+        return {
+            a.y*b.z-a.z*b.y,
+            a.z*b.x-a.x*b.z,
+            a.x*b.y-a.y*b.x
+        };
+    }
+
+    inline bool finite(Vector3 a)
+    {
+        return isfinite(a.x) &&
+               isfinite(a.y) &&
+               isfinite(a.z);
+    }
+
+    inline Quaternion qmul(Quaternion a, Quaternion b)
+    {
+        return {
+            a.w*b.w-a.x*b.x-a.y*b.y-a.z*b.z,
+            a.w*b.x+a.x*b.w+a.y*b.z-a.z*b.y,
+            a.w*b.y-a.x*b.z+a.y*b.w+a.z*b.x,
+            a.w*b.z+a.x*b.y-a.y*b.x+a.z*b.w
+        };
+    }
+
+    inline Quaternion conj(Quaternion q)
+    {
+        return {q.w,-q.x,-q.y,-q.z};
+    }
+
+    inline Quaternion normalized(Quaternion q)
+    {
+        float n = sqrtf(
+            q.w*q.w + q.x*q.x +
+            q.y*q.y + q.z*q.z
+        );
+
+        if (n < 1e-8f)
+            return {0,0,0,0};
+
+        float k = 1.0f / n;
+
+        return {q.w*k,q.x*k,q.y*k,q.z*k};
+    }
+
+    inline Vector3 rotate(Quaternion q, Vector3 v)
+    {
+        Vector3 u{q.x,q.y,q.z};
+        Vector3 t=mul(cross(u,v),2.0f);
+
+        return add(
+            v,
+            add(mul(t,q.w),cross(u,t))
+        );
+    }
+
+    inline Quaternion axisRotation(Vector3 a, float angle)
+    {
+        float h=angle*0.5f;
+        float s=sinf(h);
+
+        return {
+            cosf(h),
+            a.x*s,
+            a.y*s,
+            a.z*s
+        };
+    }
+
+    inline Vector3 rotationError(
+        Quaternion target,
+        Quaternion actual
+    )
+    {
+        Quaternion e=normalized(
+            qmul(target,conj(actual))
+        );
+
+        if (e.w<0)
+            e={-e.w,-e.x,-e.y,-e.z};
+
+        float s=sqrtf(
+            e.x*e.x+e.y*e.y+e.z*e.z
+        );
+
+        float k=s<1e-6f
+            ? 2.0f
+            : 2.0f*atan2f(s,e.w)/s;
+
+        return {e.x*k,e.y*k,e.z*k};
+    }
+
+    bool modelValid()
+    {
+        if (!Config::KINEMATICS_CONFIGURED ||
+            !Config::JOINT_LIMITS_CONFIGURED ||
+            !finite(homeToolPosition))
+            return false;
+
+        float n=
+            homeToolOrientation.w*homeToolOrientation.w+
+            homeToolOrientation.x*homeToolOrientation.x+
+            homeToolOrientation.y*homeToolOrientation.y+
+            homeToolOrientation.z*homeToolOrientation.z;
+
+        if (!isfinite(n) || fabsf(n-1.0f)>0.01f)
+            return false;
+
+        for (int j=0; j<7; ++j)
+        {
+            const auto& a=joints[j];
+
+            float axisNorm=dot(a.axis,a.axis);
+
+            if (!finite(a.point) ||
+                !finite(a.axis) ||
+                fabsf(axisNorm-1.0f)>0.01f ||
+                !isfinite(Config::JOINT_MIN_RAD[j]) ||
+                !isfinite(Config::JOINT_MAX_RAD[j]) ||
+                Config::JOINT_MIN_RAD[j] >=
+                    Config::JOINT_MAX_RAD[j] ||
+                Config::JOINT_MAX_VELOCITY_RAD_S[j]<=0)
+                return false;
+        }
+
+        return true;
+    }
+
+    bool forward(const float q[7], State& out)
+    {
+        Vector3 p{0,0,0};
+        Quaternion r{1,0,0,0};
+
+        for (int j=0; j<7; ++j)
+        {
+            if (!isfinite(q[j]))
+                return false;
+
+            const auto& s=joints[j];
+
+            out.jointPoint[j]=
+                add(p,rotate(r,s.point));
+
+            out.jointAxis[j]=
+                rotate(r,s.axis);
+
+            Quaternion step=
+                axisRotation(s.axis,q[j]);
+
+            p=add(
+                p,
+                rotate(
+                    r,
+                    sub(s.point,rotate(step,s.point))
+                )
+            );
+
+            r=normalized(qmul(r,step));
+        }
+
+        out.position=add(
+            p,
+            rotate(r,homeToolPosition)
+        );
+
+        out.orientation=normalized(
+            qmul(r,homeToolOrientation)
+        );
+
+        return finite(out.position) &&
+               isfinite(out.orientation.w);
+    }
+
+    bool solve7(float a[7][8], float x[7])
+    {
+        for (int col=0; col<7; ++col)
+        {
+            int pivot=col;
+
+            for (int row=col+1; row<7; ++row)
+            {
+                if (fabsf(a[row][col]) >
+                    fabsf(a[pivot][col]))
+                    pivot=row;
+            }
+
+            if (!isfinite(a[pivot][col]) ||
+                fabsf(a[pivot][col])<1e-7f)
+                return false;
+
+            if (pivot!=col)
+            {
+                for (int k=col; k<8; ++k)
+                {
+                    float tmp=a[pivot][k];
+                    a[pivot][k]=a[col][k];
+                    a[col][k]=tmp;
+                }
+            }
+
+            float inv=1.0f/a[col][col];
+
+            for (int k=col; k<8; ++k)
+                a[col][k]*=inv;
+
+            for (int row=0; row<7; ++row)
+            {
+                if (row==col)
+                    continue;
+
+                float f=a[row][col];
+
+                for (int k=col; k<8; ++k)
+                    a[row][k]-=f*a[col][k];
+            }
+        }
+
+        for (int i=0; i<7; ++i)
+        {
+            x[i]=a[i][7];
+
+            if (!isfinite(x[i]))
+                return false;
+        }
+
+        return true;
+    }
+
+    bool inverse(
+        const TargetPose& target,
+        const JointState& measured,
+        JointGoal& goal
+    )
+    {
+        goal={};
+
+        if (!modelValid() || !finite(target.position))
+            return false;
+
+        float qnorm=
+            target.orientation.w*target.orientation.w+
+            target.orientation.x*target.orientation.x+
+            target.orientation.y*target.orientation.y+
+            target.orientation.z*target.orientation.z;
+
+        if (!isfinite(qnorm) ||
+            fabsf(qnorm-1.0f)>0.05f)
+            return false;
+
+        Quaternion wanted=
+            normalized(target.orientation);
+
+        float q[7],seed[7];
+
+        for (int j=0; j<7; ++j)
+        {
+            float v=measured.positionRad[j];
+
+            if (!isfinite(v) ||
+                v<Config::JOINT_MIN_RAD[j] ||
+                v>Config::JOINT_MAX_RAD[j])
+                return false;
+
+            q[j]=seed[j]=v;
+        }
+
+        constexpr float posWeight=2.0f;
+        constexpr float damping=0.06f;
+        constexpr float postureWeight=0.002f;
+
+        for (int iter=0; iter<32; ++iter)
+        {
+            State s{};
+
+            if (!forward(q,s))
+                return false;
+
+            Vector3 ep=sub(
+                target.position,s.position
+            );
+
+            Vector3 er=rotationError(
+                wanted,s.orientation
+            );
+
+            if (sqrtf(dot(ep,ep))<0.003f &&
+                sqrtf(dot(er,er))<0.025f)
+            {
+                for (int j=0; j<7; ++j)
+                {
+                    goal.positionRad[j]=q[j];
+
+                    goal.velocityLimitRadPerSecond[j]=
+                        Config::JOINT_MAX_VELOCITY_RAD_S[j];
+                }
+
+                return true;
+            }
+
+            float error[6]={
+                posWeight*ep.x,
+                posWeight*ep.y,
+                posWeight*ep.z,
+                er.x,er.y,er.z
+            };
+
+            float J[6][7]{};
+
+            for (int j=0; j<7; ++j)
+            {
+                Vector3 v=cross(
+                    s.jointAxis[j],
+                    sub(s.position,s.jointPoint[j])
+                );
+
+                J[0][j]=posWeight*v.x;
+                J[1][j]=posWeight*v.y;
+                J[2][j]=posWeight*v.z;
+
+                J[3][j]=s.jointAxis[j].x;
+                J[4][j]=s.jointAxis[j].y;
+                J[5][j]=s.jointAxis[j].z;
+            }
+
+            float A[7][8]{};
+
+            for (int i=0; i<7; ++i)
+            {
+                for (int j=0; j<7; ++j)
+                {
+                    for (int k=0; k<6; ++k)
+                        A[i][j]+=J[k][i]*J[k][j];
+                }
+
+                A[i][i]+=
+                    damping*damping+postureWeight;
+
+                for (int k=0; k<6; ++k)
+                    A[i][7]+=J[k][i]*error[k];
+
+                A[i][7]+=
+                    postureWeight*(seed[i]-q[i]);
+            }
+
+            float delta[7];
+
+            if (!solve7(A,delta))
+                return false;
+
+            for (int j=0; j<7; ++j)
+            {
+                float step=fmaxf(
+                    -0.12f,
+                    fminf(0.12f,delta[j])
+                );
+
+                q[j]=fmaxf(
+                    Config::JOINT_MIN_RAD[j],
+                    fminf(
+                        Config::JOINT_MAX_RAD[j],
+                        q[j]+step
+                    )
+                );
+            }
+        }
+
+        return false;
+    }
 }
+
+
+namespace ArmBus
+{
+    struct MotorMap
+    {
+        uint8_t id;
+        uint8_t protocol;
+        int8_t direction;
+        float reduction;
+        float zeroDeg;
+        float minimumMotorDeg;
+        float maximumMotorDeg;
+    };
+
+    // Q1 through Q7 motor configurations.
+    // All entries must be calibrated before use.
+    //
+    // Protocol: 1 or 2
+    // Direction: -1 or +1
+    // Reduction: motor rotations / joint rotation
+    //
+    // Empty mapping intentionally fails validation.
+
+constexpr MotorMap mapping[7] = {
+    // ID, Protocol, Direction, Motor/Joint ratio
+    // zeroDeg and raw motor limits remain uncalibrated.
+
+    {1, 2, -1, 5.0f},            // Q1 - Shoulder
+    {2, 2, -1, 5.0f},            // Q2 - Shoulder
+    {3, 2, -1, 1.0f},            // Q3 - Reversed from V1
+    {4, 1, +1, 3.0f},            // Q4 - 3:1 reduction
+    {5, 1, -1, 1.0f},            // Q5 - Reversed from V1
+    {6, 1, -1, 4.0f},            // Q6 - Wrist
+    {7, 1, -1, 4.0f}             // Q7 - Wrist
+};
+
+
+    constexpr float MOTOR_DEG_TO_RAD =
+    0.017453292519943295f;
+
+constexpr float MOTOR_RAD_TO_DEG =
+    57.29577951308232f;
+
+    Dynamixel2Arduino dxl(
+        Serial2,
+        Config::DXL_DIR_PIN
+    );
+
+    bool initialized = false;
+
+    bool configurationValid()
+    {
+        if (
+            !Config::ARM_MOTOR_MAP_CONFIGURED ||
+            Config::DXL_DIR_PIN < 0
+        )
+        {
+            return false;
+        }
+
+        for (int j=0; j<7; ++j)
+        {
+            const MotorMap& m=mapping[j];
+
+            if (
+                m.id<1 ||
+                m.id>252 ||
+                (m.protocol!=1 && m.protocol!=2) ||
+                (m.direction!=1 && m.direction!=-1) ||
+                !isfinite(m.reduction) ||
+                m.reduction<=0 ||
+                !isfinite(m.zeroDeg) ||
+                !isfinite(m.minimumMotorDeg) ||
+                !isfinite(m.maximumMotorDeg) ||
+                m.minimumMotorDeg>=m.maximumMotorDeg
+            )
+            {
+                return false;
+            }
+
+            // Prevent duplicate motor addresses.
+            for (int k=0; k<j; ++k)
+            {
+                if (mapping[k].id==m.id)
+                    return false;
+            }
+        }
+
+        return true;
+    }
+
+    bool initialize()
+    {
+        if (!configurationValid())
+            return false;
+
+        dxl.begin(Config::DXL_BAUD);
+
+        for (int j=0; j<7; ++j)
+        {
+            dxl.setPortProtocolVersion(
+                float(mapping[j].protocol)
+            );
+
+            if (!dxl.ping(mapping[j].id))
+                return false;
+        }
+
+        initialized=true;
+        return true;
+    }
+
+    bool readFeedback(JointState& state)
+    {
+        state={};
+
+        if (!initialized)
+            return false;
+
+        for (int j=0; j<7; ++j)
+        {
+            const MotorMap& m=mapping[j];
+
+            dxl.setPortProtocolVersion(
+                float(m.protocol)
+            );
+
+            float pDeg=dxl.getPresentPosition(
+                m.id,
+                UNIT_DEGREE
+            );
+
+            bool positionOK =
+                dxl.getLastLibErrCode()==DXL_LIB_OK;
+
+            float vRPM=dxl.getPresentVelocity(
+                m.id,
+                UNIT_RPM
+            );
+
+            bool velocityOK =
+                dxl.getLastLibErrCode()==DXL_LIB_OK;
+
+            if (
+                !positionOK ||
+                !velocityOK ||
+                !isfinite(pDeg) ||
+                !isfinite(vRPM) ||
+                pDeg<m.minimumMotorDeg ||
+                pDeg>m.maximumMotorDeg
+            )
+            {
+                return false;
+            }
+
+            const float factor =
+                float(m.direction)*m.reduction;
+
+            // Motor position -> robot joint position.
+            state.positionRad[j] =
+                ((pDeg - m.zeroDeg) / factor) * MOTOR_DEG_TO_RAD;
+
+            // Motor RPM -> robot joint angular velocity.
+            state.velocityRadPerSecond[j] =
+                (vRPM/factor) *
+                (2.0f*3.14159265358979323846f/60.0f);
+
+            state.onlineMask |= uint8_t(1u<<j);
+        }
+
+        state.valid=true;
+        return true;
+    }
+
+    bool writePositions(const JointCommand& command)
+    {
+        // Independent software transmission lock.
+        if (
+            !Config::ENABLE_MOTOR_TRANSMISSION ||
+            !initialized ||
+            !validateJointCommand(command)
+        )
+        {
+            return false;
+        }
+
+        float motorDegrees[7];
+
+        // Validate every target before transmitting.
+        for (int j=0; j<7; ++j)
+        {
+            const MotorMap& m=mapping[j];
+
+            motorDegrees[j] =
+                m.zeroDeg +
+                float(m.direction)*m.reduction*
+                command.positionRad[j]*RAD_TO_DEG;
+
+            if (
+                !isfinite(motorDegrees[j]) ||
+                motorDegrees[j]<m.minimumMotorDeg ||
+                motorDegrees[j]>m.maximumMotorDeg
+            )
+            {
+                return false;
+            }
+        }
+
+        // Only the Motor task owns this bus.
+        for (int j=0; j<7; ++j)
+        {
+            const MotorMap& m=mapping[j];
+
+            dxl.setPortProtocolVersion(
+                float(m.protocol)
+            );
+
+            if (!dxl.setGoalPosition(
+                m.id,
+                motorDegrees[j],
+                UNIT_DEGREE
+            ))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+}
+
+
+
+bool calculateInverseKinematics(
+    const TargetPose& target,
+    const JointState& measuredState,
+    JointGoal& goal
+)
+{
+    return ArmKinematics::inverse(
+        target,
+        measuredState,
+        goal
+    );
+}
+
+
 
 bool sendJointCommandToMotors(
     const JointCommand& command
 )
 {
-    (void)command;
-
-    // Motor task owns the actuator communication interface.
-    // Physical transmission remains disabled.
-
-    return false;
+    return ArmBus::writePositions(command);
 }
+
 
 // New trajectory calculation function
 bool advanceAxisProfile(AxisProfile& axis, float goalPosition, float velocityLimit, float accelerationLimit, float dtSeconds);
