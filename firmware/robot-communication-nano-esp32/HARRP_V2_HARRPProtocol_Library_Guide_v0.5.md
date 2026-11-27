@@ -1,12 +1,12 @@
 # HARRP V2 — `HARRPProtocol.h` Developer Guide
 
-**Revision:** 0.4  
-**Prepared:** 2026-11-15  
+**Revision:** 0.5  
+**Prepared:** 2026-11-27  
 **Reference implementation:** `firmware/robot-communication-nano-esp32/src/HARRPProtocol.h`  
-**Implementation baseline:** Git commit `918fcd0` (`feature/esp32-comm-hub-v2`)  
+**Implementation baseline:** `feature/esp32-comm-hub-v2`, initial Git commit `918fcd0` plus agreed 27 November dataset-range changes (new commit hash not supplied)  
 **Companion specification:** [`HARRP_V2_Communication_Protocol.md`](HARRP_V2_Communication_Protocol.md)
 
-> **Status:** Initial handoff guide. It describes the uploaded `HARRPProtocol.h` implementation, not an unimplemented proposed API. Arm/finger payload contents, sensor definitions, error-code assignments and endpoint restart policy may evolve. The *wire format and existing helper behavior* below are the current baseline.
+> **Status:** Updated handoff guide. It preserves the uploaded `HARRPProtocol.h` API and incorporates the agreed 27 November identifier-range changes. The latest committed header and full firmware build have not been independently verified. Arm/finger payload contents, sensor definitions, error-code assignments and endpoint restart policy may evolve. The *wire format and existing helper behavior* below are the current baseline.
 
 ## 1. Purpose and scope
 
@@ -65,7 +65,7 @@ All multibyte integer fields are **little-endian**.
 | Absolute byte offset | Size | Name | Notes |
 |---|---:|---|---|
 | `0–3` | 4 B | Magic | ASCII `HRP2`, hexadecimal `48 52 50 32` |
-| `4` | 1 B | Dataset ID | `0x00`–`0x0F` allocated identifier space |
+| `4` | 1 B | Dataset ID | `0x00`–`0xFF` allocation space (256 values) |
 | `5–6` | 2 B | Payload length | Unsigned 16-bit integer; counts *only* payload bytes |
 | `7` onward | N B | Payload | Opaque from the transport library's perspective |
 | `7+N` through `10+N` | 4 B | CRC32 | CRC of header + payload; transmitted little-endian |
@@ -82,10 +82,9 @@ The library currently sets `MAX_PAYLOAD = 256` and `MAX_FRAME = 267`. No protoco
 | `0x01` | `HRP2::FINGER` | Finger target/control | Supported; fixed 36-byte payload including metadata |
 | `0x02` | `HRP2::SENSOR` | Sensor feedback | Supported; variable payload, at least 12 bytes |
 | `0x03` | `HRP2::ERROR` | Error report | Supported; exactly 1 payload byte, value `0..99` |
-| `0x04–0x0F` | — | Reserved for future datasets | **Rejected by current library** as `ReservedId` |
-| `0x10–0xFF` | — | Outside assigned ID space | Rejected as `InvalidId` |
+| `0x04–0xFF` | — | Reserved for future datasets (252 IDs) | **Rejected by current library** as `ReservedId` |
 
-**Important:** Although 16 IDs are available, *only the four defined IDs are accepted now*. Assigning a reserved ID later requires a coordinated library, documentation and firmware update.
+**Important:** Although 256 IDs are available, *only the four defined IDs are accepted now*. `MAX_DATASET_ID` is `0xFF` (255), the largest `uint8_t` value. The expanded space does not enable extra datasets, allocate extra frame buffers or change the wire format. Assigning a reserved ID later requires a coordinated library, documentation and firmware update.
 
 ### Control/feedback payload prefix
 
@@ -150,7 +149,7 @@ Here is the **exact identity** of every part:
 | `.bytes` | **Library (`Frame` member)** | Fixed-capacity `uint8_t` array storing the full wire packet | **No**, not without changing the structure and its users |
 | `.length` | **Library (`Frame` member)** | `size_t` count of *valid* bytes in `.bytes` | **No**, not without changing the structure and its users |
 | `HRP2::MAX_FRAME` | Library | Buffer capacity: `267` bytes | Reference by this symbol, not a locally invented value |
- 
+
 **Critical distinction:** `HRP2::Frame` is a **software buffer wrapper**, **not** a packed C++ representation of the wire header. Only `frame.bytes[0]` through `frame.bytes[frame.length - 1]` are sent over UART/UDP. The separate C++ member `frame.length` is **not transmitted**; it tells your program how much of the array contains a complete frame.
 
 The 267 bytes in `.bytes` are capacity; they do not mean there are always 267 bytes of valid data. A newly created `Frame` has `length == 0` and a zero-initialized array. It is not yet a valid packet.
@@ -173,7 +172,7 @@ The dot `.` is the C++ **member access operator**. `frame.bytes` means “the `b
 | Library-defined type | `HRP2::Validation` | An enum class identifying a validation result |
 | Library-defined dataset constants | `HRP2::ARM`, `HRP2::FINGER`, `HRP2::SENSOR`, `HRP2::ERROR` | Accepted dataset IDs `0x00` to `0x03` |
 | Library-defined size constants | `HRP2::HEADER_SIZE`, `HRP2::CRC_SIZE`, `HRP2::METADATA_SIZE`, `HRP2::MAX_PAYLOAD`, `HRP2::MAX_FRAME`, `HRP2::ARM_PAYLOAD`, `HRP2::FINGER_PAYLOAD`, `HRP2::ERROR_PAYLOAD` | Sizes used throughout the library |
-| Library-defined limits | `HRP2::MAX_DATASET_ID`, `HRP2::MAX_ERROR_CODE` | Upper bounds for IDs and error codes |
+| Library-defined limits | `HRP2::MAX_DATASET_ID`, `HRP2::MAX_ERROR_CODE` | Maximum ID value (`0xFF`, 255) and maximum error code (99) |
 | Library-defined marker | `HRP2::MAGIC` | Four ASCII bytes spelling `HRP2` |
 | Library-defined validation values | `HRP2::Validation::Valid`, `...::BadCrc`, etc. | Specific outcomes returned by validators |
 | Programmer-defined local variable | `frame`, `payload`, `result`, `sequenceNumber` | Names chosen by the application; the library does not supply their values |
@@ -245,7 +244,7 @@ The `Frame` type is specifically required by the first argument of the library's
 - **Do not assume `encode()` generates application metadata.** Session token, sequence counter, producer timestamp and opaque application bytes must be filled into the payload by the sender before encoding; `encode()` builds the common header and CRC.
 - **Do not assume `validate()` validates motion freshness or safety.** It validates the wire frame only. An ARM packet with all-zero metadata can pass structural/CRC validation if correctly encoded.
 - **Do not read beyond an available buffer.** The raw integer helpers read exactly 2 or 4 bytes; `validateHeader()` reads at least 7; none of these pointers carry a buffer length or perform bounds checks. A UART receiver must collect enough bytes first.
-- **Do not confuse protocol identifiers with implemented IDs.** The space permits `0x00..0x0F`, but the current library accepts only `0x00..0x03`; other in-range IDs return `ReservedId`.
+- **Do not confuse protocol identifiers with implemented IDs.** The space permits `0x00..0xFF`, but the current library accepts only `0x00..0x03`; other in-range IDs return `ReservedId`.
 - **Do not treat CRC as message delivery or authentication.** A valid frame can be stale, duplicated, inappropriate for execution, or sent by an untrusted peer. These are outside the shared library.
 
 ### 4.1 All eight functions at a glance
@@ -416,7 +415,7 @@ HRP2::Validation result = HRP2::validateHeader(header);
 
 **Purpose:** Reject malformed or unsupported frame headers **before** waiting for the rest of the UART frame.
 
-It checks the `HRP2` magic, dataset ID range, whether the ID is implemented, maximum payload length, and dataset-specific length requirements. It does not calculate CRC32, check application data, or wait for missing bytes.
+It checks the `HRP2` magic, whether the ID is implemented, maximum payload length, and dataset-specific length requirements. Every possible ID byte is now in range; `0x04–0xFF` returns `ReservedId`. The old upper-bound comparison is removed because a `uint8_t` cannot exceed `0xFF`. It does not calculate CRC32, check application data, or wait for missing bytes.
 
 ```cpp
 if (receivedByteCount >= HRP2::HEADER_SIZE) {
@@ -505,8 +504,8 @@ On failure, `encode()` returns `false` and sets `output.length` to zero. It does
 |---|---|
 | `HRP2::Validation::Valid` | Frame/header passes all checks applicable to the call |
 | `HRP2::Validation::BadMagic` | First four bytes do not match `HRP2` |
-| `HRP2::Validation::InvalidId` | Dataset ID greater than `0x0F` |
-| `HRP2::Validation::ReservedId` | ID is `0x04–0x0F` and not currently implemented |
+| `HRP2::Validation::InvalidId` | Retained for source compatibility; not returned by current validators because every `uint8_t` ID is in range |
+| `HRP2::Validation::ReservedId` | ID is `0x04–0xFF` and not currently implemented |
 | `HRP2::Validation::BadLength` | Declared or actual length conflicts with limits / dataset requirements |
 | `HRP2::Validation::BadCrc` | CRC32 computed from bytes differs from appended value; returned by `validate()` |
 | `HRP2::Validation::InvalidError` | Error code exceeds 99; returned by `validate()` |
@@ -713,7 +712,17 @@ int main() {
     assert(HRP2::encode(frame, HRP2::FINGER, finger, sizeof(finger)));
     assert(frame.length == 47);
 
-    assert(!HRP2::encode(frame, 0x04, &code, 1)); // Reserved ID.
+    static_assert(HRP2::MAX_DATASET_ID == 0xFF, "Full ID byte range");
+    // All 252 unassigned IDs must be rejected. Use a wider loop counter
+    // so incrementing past 255 does not wrap back to zero.
+    for (unsigned id = 4; id <= HRP2::MAX_DATASET_ID; ++id) {
+        uint8_t header[HRP2::HEADER_SIZE] = {
+            'H', 'R', 'P', '2', static_cast<uint8_t>(id), 1, 0
+        };
+        assert(HRP2::validateHeader(header) == HRP2::Validation::ReservedId);
+        assert(!HRP2::encode(frame, static_cast<uint8_t>(id), &code, 1));
+        assert(frame.length == 0);
+    }
 }
 ```
 
@@ -732,7 +741,8 @@ A successful run has no assertion failures. This verifies basic packet encoding 
 |---|---|
 | Wrong magic | `BadMagic` |
 | Valid magic, ID `0x04` | `ReservedId` |
-| Valid magic, ID `0x10` | `InvalidId` |
+| Valid magic, ID `0x10` | `ReservedId` |
+| Valid magic, ID `0xFF` | `ReservedId` |
 | Arm payload length other than 88 | `BadLength` |
 | Finger payload length other than 36 | `BadLength` |
 | Sensor payload length below 12 or above 256 | `BadLength` |
@@ -749,7 +759,7 @@ A successful run has no assertion failures. This verifies basic packet encoding 
 3. **No stream acceptance policy.** Session changes, sequence rollover and timestamp freshness are endpoint responsibilities. The precise restart-acceptance policy is still open.
 4. **No guaranteed delivery.** The error dataset has no sequence or acknowledgment. CRC detects corruption of received frames but cannot identify every lost or duplicated event.
 5. **No command authorization or safety decision.** Actual motor controllers enforce local limits, safety conditions, and eventual emergency-stop rules.
-6. **No automatic support for reserved datasets.** New IDs require changes to `validateHeader()` and appropriate integration tests.
+6. **No automatic support for reserved datasets.** New IDs require changes to `validateHeader()`, explicit hub routing and payload definitions, and appropriate integration tests. Do not pass IDs outside the byte range to `encode()`; its `uint8_t` argument cannot detect a value that has already been narrowed (for example, 256 converted to 0).
 7. **Fixed sizes are part of compatibility.** Changing arm/finger payload length or metadata layout changes what existing firmware accepts.
 8. **Legacy incompatibility.** Older draft1b also used magic `HRP2` but a different header. It is **not wire-compatible** with this simplified protocol. Update connected endpoints together; the magic string alone cannot detect a mixed-firmware deployment.
 9. **No input pointer checks.** `validateHeader()`, integer accessors, `crc32()`, and `validate()` presume readable input buffers of the stated size; the caller must enforce bounds and valid pointers.
@@ -765,6 +775,7 @@ When updating `HARRPProtocol.h`, a contributor should update the matching protoc
 
 | Revision | Date | Description |
 |---|---|---|
+| 0.5 | 2026-11-27 | Expand the allocation space to 256 IDs, classify all 252 unassigned values as `ReservedId`, retain the legacy `InvalidId` enum member, and extend smoke tests. No changes to existing packet layout, supported payload sizes or function signatures. |
 | 0.4 | 2026-11-15 | Added required prerequisites to the API chapter: full `Frame` definition, library-defined members versus programmer variables, packet-buffer ownership, transmitted versus in-memory fields, API symbol glossary, exact byte offsets, producer/receiver data provenance, and caller preconditions. No library implementation changes. |
 | 0.3 | 2026-11-15 | Reorganized the complete eight-function API as directly usable C++ calls with argument order, variable origin, argument types, return values, examples, bounds requirements and workflow quick-reference. No library implementation changes. |
 | 0.2 | 2026-11-15 | Expanded all eight public functions into a detailed API reference, including argument origins, return values, buffer preconditions, byte offsets, and producer/receiver usage. |

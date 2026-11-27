@@ -1,15 +1,15 @@
 # HARRP V2 — Communication Architecture and HRP2 Protocol
 
-**Engineering handoff draft — Revision 0.1**  
-**Date:** 13 November 2026  
+**Engineering handoff draft — Revision 0.2**  
+**Date:** 27 November 2026  
 **Project:** HARRP V2 robotic arm and anthropomorphic hand  
 **Repository:** [`captainShnitzel/HARRP`](https://github.com/captainShnitzel/HARRP)  
-**Firmware baseline:** `feature/esp32-comm-hub-v2`, commit `918fcd0`  
+**Firmware baseline:** `feature/esp32-comm-hub-v2`; initial commit `918fcd0`, with the 27 November dataset-range update (new commit hash not supplied)  
 **Suggested repository location:** `docs/HARRP_V2_Communication_Protocol.md`
 
 > **Document status:** Initial technical reference for students and project collaborators. It describes the agreed communication architecture and the first compiling Nano ESP32 implementation. It is **not** evidence of completed hardware integration, a frozen sensor specification, or a certified safety system. Items marked **TBD** must be resolved by the responsible developer before integration.
 >
-> **Source note:** The firmware snapshot used to prepare this draft predates the project's reported final manual edits. The developer reports that commit `918fcd0` includes a compiling build with Nano READY assigned to D2, the three-second UDP inactivity reset removed, and Wi-Fi/READY decoupled. Those final source edits and physical behavior have not been independently re-inspected here. Confirm against the actual committed tree before accepting this document as an implementation audit.
+> **Source note:** Revision 0.2 uses the latest hub source supplied for review (D2 READY output, removal of the UDP inactivity reset, and independent UART readiness) and the subsequently agreed dataset-range changes to the shared header and UART parser. The latest committed tree, full firmware build and physical behavior have not been independently verified. Confirm against the actual committed tree before accepting this document as an implementation audit.
 
 ---
 
@@ -22,7 +22,7 @@ HARRP is a fixed, multi-controller robot. Its communication software carries **c
 | Protocol signature | ASCII **`HRP2`** (`48 52 50 32`) |
 | Transport style | Push-based; no ordinary GET/REPLY exchange |
 | Common frame | 4-byte magic + 1-byte ID + 2-byte payload length + payload + 4-byte CRC32 |
-| Supported dataset IDs | `0x00`–`0x03`; `0x04`–`0x0F` reserved |
+| Supported dataset IDs | `0x00`–`0x03`; `0x04`–`0xFF` reserved (252 IDs) |
 | Maximum payload / frame | 256 bytes / 267 bytes in the current implementation |
 | Control/feedback metadata | 4-byte session token + 4-byte sequence + 4-byte producer timestamp |
 | Error metadata | None; one binary error-code byte, decimal range 00–99 |
@@ -118,7 +118,7 @@ A receiver or bridge must:
 
 1. Find the four-byte `HRP2` signature. On UART, recover from invalid prefixes without treating them as a packet.
 2. Read the dataset ID and little-endian payload length.
-3. Check the assigned ID and applicable payload limits; reject invalid/reserved IDs.
+3. Check whether the dataset ID is implemented and enforce applicable payload limits; reject reserved IDs.
 4. Wait for the **complete** frame, within its bounded receive storage.
 5. Recalculate CRC32 over the header and payload and compare with the four CRC bytes.
 6. Apply any dataset **structural** constraints, e.g., error code must be `0–99`.
@@ -130,7 +130,7 @@ The communication gateway stops here. Session acceptance, target validity, motio
 
 ## 4. Dataset ID registry and fixed routing
 
-IDs occupy one byte but only **16 identifiers** are allocated by the project, from `0x00` through `0x0F`.
+IDs occupy one unsigned byte. The full **256-identifier space** (`0x00` through `0xFF`, decimal 0–255) is available for allocation. Four IDs are implemented; the other 252 are reserved.
 
 | Hex ID | Decimal | Dataset | Normal producer(s) | Intended recipient / use | Current status |
 |---|---:|---|---|---|---|
@@ -138,20 +138,9 @@ IDs occupy one byte but only **16 identifiers** are allocated by the project, fr
 | `0x01` | 1 | Finger targets | Wearable / assisted controller | Palm ESP32-S3 via Teensy | Active; payload size allocated |
 | `0x02` | 2 | Sensor feedback | Palm/sensing subsystem; authoritative producer TBD | Upstream wearable or Thor | Active ID; contents TBD |
 | `0x03` | 3 | Error reports | Teensy, palm, and other fault producers | Upstream diagnostics and hub display/log | Active ID; codes TBD |
-| `0x04` | 4 | Reserved | — | — | Not accepted by current library |
-| `0x05` | 5 | Reserved | — | — | Not accepted by current library |
-| `0x06` | 6 | Reserved | — | — | Not accepted by current library |
-| `0x07` | 7 | Reserved | — | — | Not accepted by current library |
-| `0x08` | 8 | Reserved | — | — | Not accepted by current library |
-| `0x09` | 9 | Reserved | — | — | Not accepted by current library |
-| `0x0A` | 10 | Reserved | — | — | Not accepted by current library |
-| `0x0B` | 11 | Reserved | — | — | Not accepted by current library |
-| `0x0C` | 12 | Reserved | — | — | Not accepted by current library |
-| `0x0D` | 13 | Reserved | — | — | Not accepted by current library |
-| `0x0E` | 14 | Reserved | — | — | Not accepted by current library |
-| `0x0F` | 15 | Reserved | — | — | Not accepted by current library |
+| `0x04–0xFF` | 4–255 | Reserved | — | — | Rejected as `ReservedId` |
 
-**Rule:** `0x10–0xFF` are outside the currently allocated ID space. IDs `0x04–0x0F` are inside the reserved space but remain unsupported until the shared protocol definitions and routing rules are updated.
+**Rule:** All possible on-wire ID byte values are in range. The shared library sets `MAX_DATASET_ID = 0xFF` and returns `ReservedId` for `0x04–0xFF`; the `InvalidId` enum member is retained for source compatibility but is not returned by the current validators. Reserved IDs remain unsupported until their payload definitions and routing rules are explicitly added. The Nano UART parser counts reserved IDs using the result of `validateHeader()` rather than a hardcoded range. No additional buffers or diagnostic datasets are enabled by this expansion. Existing `0x00–0x03` frames remain wire-compatible; header, CRC, payload sizes and routing are unchanged.
 
 ### 4.1 Direction map for the first Nano hub
 
@@ -374,13 +363,15 @@ Owns hardware integration: Wi-Fi AP / UDP, `Serial0` UART, GPIO READY, LED/displ
 
 ### 9.3 Implementation baseline
 
-At the time of this draft, the working feature branch has been reported to compile and was pushed as:
+The original simplified hub baseline was reported to compile and was pushed as:
 
 ```text
 Branch:  feature/esp32-comm-hub-v2
 Commit:  918fcd0
 Title:   Implement simplified HRP2 Nano ESP32 communication hub
 ```
+
+The 27 November update expands the ID allocation range and centralizes reserved-ID classification; its commit hash and full firmware build result have not been supplied.
 
 The previous communication implementation used a different, larger `HRP2` header with GET/REPLY and device addressing; it is **not wire-compatible** with this simplified HRP2 frame despite the same four ASCII magic bytes. The old V1 communication format is also incompatible. All participating senders and receivers must be updated together; do not mix old and new message formats.
 
@@ -400,7 +391,7 @@ The following is a practical handoff checklist; it is **not** a claim that these
 - [ ] Verify a valid 99-byte arm frame and valid 47-byte finger frame travel unchanged from Wi-Fi to Teensy.
 - [ ] Verify variable-size sensor feedback is transported from Teensy to the wearable without modification.
 - [ ] Verify error frames reach local display/log and appropriate upstream destination; simulate queue overflow.
-- [ ] Test malformed header, invalid/reserved ID, bad length, corrupted CRC, truncated UART frame, and noise before a valid frame.
+- [ ] Test malformed header, reserved IDs (including `0x04`, `0x10` and `0xFF`), bad length, corrupted CRC, truncated UART frame, and noise before a valid frame. Confirm rejection and the reserved counter on both UDP and UART.
 - [ ] Test sustained 2 Mbps UART traffic, back-to-back frames, full-duplex traffic and READY flow control with a logic analyzer.
 - [ ] Confirm that Wi-Fi silence alone does not close the socket or toggle UART READY; test actual station and AP failure recovery.
 - [ ] Confirm that stale commands do not resume unexpectedly after link or producer restart; test this in final consuming controllers.
@@ -441,6 +432,7 @@ The following is a practical handoff checklist; it is **not** a claim that these
 
 | Revision | Date | Description |
 |---|---|---|
+| **0.2** | 2026-11-27 | Expand the dataset ID allocation space to 256 values; retain four implemented IDs and classify all 252 unassigned values as reserved. Document unchanged wire layout and library-driven UART reserved-ID counting. Update integration tests and baseline status. |
 | **0.1** | 2026-11-13 | Initial student handoff draft. Documents fixed-routing HRP2, shared header, dataset registry, allocated sizes, CRC, Nano hardware interfaces, buffering and current open decisions. |
 
 ### Revision procedure
