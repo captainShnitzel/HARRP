@@ -16,7 +16,7 @@
 #define HARRP_NANO_READY_PIN D2 
 #endif
 #ifndef HARRP_DIAGNOSTIC_LEVEL
-#define HARRP_DIAGNOSTIC_LEVEL 1 // 0 silent, 1 errors/link events, 2 periodic counters.
+#define HARRP_DIAGNOSTIC_LEVEL 2
 #endif
 
 namespace Config {
@@ -96,7 +96,6 @@ uint32_t lastUdpMs = 0, lastUartMs = 0;
 bool seenUart = false;
 bool wifiAttempted = false, socketAttempted = false;
 uint32_t lastWifiAttemptMs = 0, lastSocketAttemptMs = 0, lastHealthMs = 0;
-uint32_t socketStartedMs = 0;
 
 Frame uartRx, uartTx;
 size_t uartTxOffset = 0;
@@ -267,9 +266,15 @@ void parseUartBuffer() {
   while (uartRx.length >= 4) {
     if (memcmp(uartRx.bytes, HRP2::MAGIC, 4) != 0) { discardUartPrefix(1); continue; }
     if (uartRx.length < HRP2::HEADER_SIZE) return;
-    if (HRP2::validateHeader(uartRx.bytes) != HRP2::Validation::Valid) {
+    HRP2::Validation headerResult =
+    HRP2::validateHeader(uartRx.bytes);
+
+    if (headerResult != HRP2::Validation::Valid) {
       ++counters.invalid;
-      if (uartRx.bytes[4] >= 4 && uartRx.bytes[4] <= 15) ++counters.unsupported;
+
+      if (headerResult == HRP2::Validation::ReservedId)
+        ++counters.unsupported;
+
       discardUartPrefix(1);
       continue;
     }
@@ -406,7 +411,6 @@ void serviceWifi() {
   lastSocketAttemptMs = now;
   udp.stop();
   socketReady = udp.begin(Config::UDP_PORT) == 1;
-  socketStartedMs = now;
   if (!socketReady) { ++counters.socketFailures; logLink(LinkEvent::SocketDown); }
 }
 
@@ -473,7 +477,7 @@ void serviceUsbReports() {
                uint32_t(millis() - lastStatusMs) >= Config::DIAGNOSTIC_PERIOD_MS) {
       lastStatusMs = millis();
       length = snprintf(usbLine, sizeof(usbLine),
-          "udp_rx=%lu uart_rx=%lu uart_tx=%lu udp_tx=%lu bad=%lu crc=%lu reserved=%lu dir=%lu replace=%lu err=%lu log_lost=%lu forward_lost=%lu link_lost=%lu timeout=%lu wifi_retry=%lu socket_fail=%lu loop_us=%lu nano_ready_pin=%d\n",
+          "udp_rx=%lu uart_rx=%lu uart_tx=%lu udp_tx=%lu bad=%lu crc=%lu reserved=%lu dir=%lu replace=%lu err=%lu log_lost=%lu forward_lost=%lu link_lost=%lu timeout=%lu wifi_retry=%lu socket_fail=%lu loop_us=%lu nano_ready_pin=%d teensy_ready=%d nano_ready=%d pending_arm=%d pending_finger=%d\n",
           (unsigned long)counters.udpAccepted, (unsigned long)counters.uartAccepted,
           (unsigned long)counters.uartFramesSent, (unsigned long)counters.udpFramesSent,
           (unsigned long)counters.invalid, (unsigned long)counters.crcErrors,
@@ -482,7 +486,12 @@ void serviceUsbReports() {
           (unsigned long)counters.errorLogLost, (unsigned long)counters.errorForwardLost,
           (unsigned long)counters.linkLogLost, (unsigned long)counters.uartTimeouts,
           (unsigned long)counters.wifiRetries, (unsigned long)counters.socketFailures,
-          (unsigned long)counters.maxLoopUs, Config::NANO_READY);
+          (unsigned long)counters.maxLoopUs,
+Config::NANO_READY,
+digitalRead(Config::TEENSY_READY),
+readyPinOkay ? digitalRead(Config::NANO_READY) : 0,
+int(toTeensy[0].pending),
+int(toTeensy[1].pending));
     }
     if (length > 0 && size_t(length) < sizeof(usbLine)) usbLength = size_t(length);
   }

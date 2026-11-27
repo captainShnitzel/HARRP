@@ -10,7 +10,7 @@
 namespace HRP2 {
 constexpr uint8_t MAGIC[4] = {'H', 'R', 'P', '2'};
 enum Dataset : uint8_t { ARM = 0x00, FINGER = 0x01, SENSOR = 0x02, ERROR = 0x03 };
-constexpr uint8_t MAX_DATASET_ID = 0x0F;
+constexpr uint8_t MAX_DATASET_ID = 0xFF;
 constexpr size_t HEADER_SIZE = 7;
 constexpr size_t CRC_SIZE = 4;
 constexpr size_t METADATA_SIZE = 12;
@@ -58,8 +58,10 @@ inline uint32_t crc32(const uint8_t* bytes, size_t length) {
 inline Validation validateHeader(const uint8_t* header) {
   if (memcmp(header, MAGIC, sizeof(MAGIC)) != 0) return Validation::BadMagic;
   uint8_t id = header[4];
-  if (id > MAX_DATASET_ID) return Validation::InvalidId;
-  if (id > ERROR) return Validation::ReservedId;
+
+// The entire uint8_t range is available for dataset allocation.
+// Unassigned dataset identifiers remain reserved.
+if (id > ERROR) return Validation::ReservedId;
   size_t length = read16(header + 5);
   if (length > MAX_PAYLOAD) return Validation::BadLength;
   if (id == ARM && length != ARM_PAYLOAD) return Validation::BadLength;
