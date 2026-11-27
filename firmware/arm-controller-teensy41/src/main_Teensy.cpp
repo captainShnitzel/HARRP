@@ -309,7 +309,7 @@ struct HubRxStatistics
     uint32_t discardedBytes;
 
     uint32_t sensorFramesSent;
-    int32_t errorFramesSent;
+    uint32_t errorFramesSent;
     uint32_t bytesSent;
 };
 
@@ -947,61 +947,6 @@ void communicationTask(void*)
 
         HubCommunication::serviceTx();
 
-if (Config::COMMUNICATION_TEST_MODE &&
-    Serial.available() > 0)
-{
-    const int command = Serial.read();
-
-    if (command == 'e')
-    {
-        const bool queued =
-            HubCommunication::publishError(42);
-
-        Serial.println(
-            queued
-                ? "Test error queued"
-                : "Test error rejected"
-        );
-    }
-    else if (command == 's')
-    {
-        static uint32_t testSequence = 0;
-
-        uint8_t payload[
-            HRP2::METADATA_SIZE + 4
-        ]{};
-
-        // Test session token.
-        HRP2::write32(payload + 0, 0x12345678u);
-
-        // Sequence number.
-        HRP2::write32(payload + 4, testSequence++);
-
-        // Producer timestamp.
-        HRP2::write32(payload + 8, millis());
-
-        // Synthetic sensor value.
-        HRP2::write32(payload + 12, 12345u);
-
-        HRP2::Frame frame{};
-
-        const bool queued =
-            HRP2::encode(
-                frame,
-                HRP2::SENSOR,
-                payload,
-                sizeof(payload)
-            ) &&
-            HubCommunication::publishSensorFrame(frame);
-
-        Serial.println(
-            queued
-                ? "Test sensor queued"
-                : "Test sensor rejected"
-        );
-    }
-}
-
         vTaskDelayUntil(
             &previousWakeTime,
             Config::COMMUNICATION_PERIOD
@@ -1571,14 +1516,50 @@ void diagnosticTask(void*)
         }
 
         HubRxStatistics commStats{};
-        Serial.print("HRP2 TX | SENSOR: ");
-        Serial.print(commStats.sensorFramesSent);
 
-        Serial.print(" | ERROR: ");
-        Serial.print(commStats.errorFramesSent);
+if (
+    xQueuePeek(
+        hubRxStatsMailbox,
+        &commStats,
+        0
+    ) == pdPASS
+)
+{
+    // Reception diagnostics.
+    Serial.print("HRP2 RX | ARM: ");
+    Serial.print(commStats.armFrames);
 
-        Serial.print(" | Bytes: ");
-        Serial.println(commStats.bytesSent);
+    Serial.print(" | FINGER: ");
+    Serial.print(commStats.fingerFrames);
+
+    Serial.print(" | Header errors: ");
+    Serial.print(commStats.badHeaders);
+
+    Serial.print(" | CRC errors: ");
+    Serial.print(commStats.badCrc);
+
+    Serial.print(" | Reserved IDs: ");
+    Serial.print(commStats.reservedIds);
+
+    Serial.print(" | Wrong direction: ");
+    Serial.print(commStats.wrongDirection);
+
+    Serial.print(" | Timeouts: ");
+    Serial.print(commStats.partialTimeouts);
+
+    Serial.print(" | Discarded bytes: ");
+    Serial.println(commStats.discardedBytes);
+
+    // Transmission diagnostics.
+    Serial.print("HRP2 TX | SENSOR: ");
+    Serial.print(commStats.sensorFramesSent);
+
+    Serial.print(" | ERROR: ");
+    Serial.print(commStats.errorFramesSent);
+
+    Serial.print(" | Bytes: ");
+    Serial.println(commStats.bytesSent);
+}
 
 if (
     xQueuePeek(
@@ -1612,7 +1593,60 @@ if (
     Serial.print(" | Discarded bytes: ");
     Serial.println(commStats.discardedBytes);
 }
+if (Config::COMMUNICATION_TEST_MODE &&
+    Serial.available() > 0)
+{
+    const int command = Serial.read();
 
+    if (command == 'e')
+    {
+        const bool queued =
+            HubCommunication::publishError(42);
+
+        Serial.println(
+            queued
+                ? "Test error queued"
+                : "Test error rejected"
+        );
+    }
+    else if (command == 's')
+    {
+        static uint32_t testSequence = 0;
+
+        uint8_t payload[
+            HRP2::METADATA_SIZE + 4
+        ]{};
+
+        // Test session token.
+        HRP2::write32(payload + 0, 0x12345678u);
+
+        // Sequence number.
+        HRP2::write32(payload + 4, testSequence++);
+
+        // Producer timestamp.
+        HRP2::write32(payload + 8, millis());
+
+        // Synthetic sensor value.
+        HRP2::write32(payload + 12, 12345u);
+
+        HRP2::Frame frame{};
+
+        const bool queued =
+            HRP2::encode(
+                frame,
+                HRP2::SENSOR,
+                payload,
+                sizeof(payload)
+            ) &&
+            HubCommunication::publishSensorFrame(frame);
+
+        Serial.println(
+            queued
+                ? "Test sensor queued"
+                : "Test sensor rejected"
+        );
+    }
+}
         vTaskDelayUntil(
             &previousWakeTime,
             Config::DIAGNOSTIC_PERIOD
@@ -2189,7 +2223,26 @@ void serviceTx()
             txOffset = 0;
             txActive = true;
         }
+// Refresh an unsent continuous sensor dataset.
+if (
+    txActive &&
+    txOffset == 0 &&
+    txFrame.bytes[4] == HRP2::SENSOR
+)
+{
+    HRP2::Frame newerFrame{};
 
+    if (
+        xQueueReceive(
+            sensorTxMailbox,
+            &newerFrame,
+            0
+        ) == pdPASS
+    )
+    {
+        txFrame = newerFrame;
+    }
+}
         // Check readiness again before starting transmission.
         if (
             txOffset == 0 &&
