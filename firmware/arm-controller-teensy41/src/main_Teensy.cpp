@@ -4,7 +4,7 @@
 
 #include <Arduino.h>
 #include <math.h>
-
+#include "HARRPProtocol.h"
 #include "arduino_freertos.h"
 #include "queue.h"
 #include "Dynamixel2Arduino.h"
@@ -19,6 +19,57 @@
 namespace Config
 {
 constexpr uint32_t SERIAL_BAUD = 115200;
+
+// ============================================================
+// HRP2 communication configuration
+// ============================================================
+
+constexpr bool COMMUNICATION_TEST_MODE = true;
+
+constexpr uint32_t HUB_UART_BAUD = 2000000;
+
+constexpr uint8_t TEENSY_READY_PIN = 27;
+
+// Additional hardware UART receive storage.
+constexpr size_t HUB_RX_BUFFER_SIZE = 4096;
+
+// Reserve capacity for frames already in transmission
+// and UART hardware buffering.
+constexpr size_t HUB_RX_HEADROOM =
+    2 * HRP2::MAX_FRAME + 128;
+
+// Maximum number of bytes processed per task iteration.
+constexpr size_t HUB_RX_BYTES_PER_PASS = 1024;
+
+// Incomplete UART frame timeout.
+constexpr uint32_t HUB_RX_TIMEOUT_MS = 20;
+
+// Communication task runs once per RTOS tick.
+constexpr TickType_t COMMUNICATION_PERIOD = 1;
+
+constexpr uint16_t COMMUNICATION_STACK_DEPTH = 1024;
+
+constexpr uint8_t COMMUNICATION_PRIORITY = 3;
+
+// Nano receiver-readiness input.
+// GPIO assignment has not yet been finalized.
+constexpr int NANO_READY_PIN = -1;
+
+// Additional UART transmit buffer.
+constexpr size_t HUB_TX_BUFFER_SIZE = 512;
+
+// Number of pending error events.
+constexpr uint8_t HUB_ERROR_QUEUE_DEPTH = 8;
+
+static_assert(
+    HUB_TX_BUFFER_SIZE > HRP2::MAX_FRAME,
+    "UART TX buffer must accommodate a complete frame"
+);
+
+static_assert(
+    HUB_RX_BUFFER_SIZE > HUB_RX_HEADROOM,
+    "Insufficient HRP2 receive buffer"
+);
 
 constexpr TickType_t SAFETY_PERIOD =
     pdMS_TO_TICKS(5);       // 200 Hz
@@ -233,6 +284,36 @@ struct SystemStatus
 };
 
 // ============================================================
+// Communication structures
+// ============================================================
+
+struct HubRxFrame
+{
+    HRP2::Frame frame;
+
+    // Local Teensy timestamp assigned upon reception.
+    uint32_t receivedAtMs;
+};
+
+struct HubRxStatistics
+{
+    uint32_t armFrames;
+    uint32_t fingerFrames;
+
+    uint32_t badHeaders;
+    uint32_t badCrc;
+    uint32_t reservedIds;
+    uint32_t wrongDirection;
+    uint32_t partialTimeouts;
+
+    uint32_t discardedBytes;
+
+    uint32_t sensorFramesSent;
+    int32_t errorFramesSent;
+    uint32_t bytesSent;
+};
+
+// ============================================================
 // RTOS objects
 // ============================================================
 
@@ -271,9 +352,47 @@ SystemStatus systemStatus{
     false
 };
 
+TaskHandle_t communicationTaskHandle = nullptr;
+// Latest received communication datasets.
+QueueHandle_t armRxMailbox = nullptr;
+QueueHandle_t fingerRxMailbox = nullptr;
+
+// Communication diagnostics.
+QueueHandle_t hubRxStatsMailbox = nullptr;
+// Latest outgoing sensor dataset.
+QueueHandle_t sensorTxMailbox = nullptr;
+
+// Pending outgoing error events.
+QueueHandle_t errorTxQueue = nullptr;
+
 // ============================================================
 // Forward declarations
 // ============================================================
+
+void communicationTask(void* parameter);
+
+namespace HubCommunication
+{
+    void initialize();
+
+    void updateReady();
+    bool nanoIsReady();
+
+    void serviceRx();
+    void serviceTx();
+
+    bool publishSensorFrame(
+        const HRP2::Frame& frame
+    );
+
+    bool publishErrorFrame(
+        const HRP2::Frame& frame
+    );
+
+    bool publishError(
+        uint8_t errorCode
+    );
+}
 
 void safetyTask(void* parameter);
 
@@ -306,6 +425,7 @@ void forceMotorEnableDisabled();
 bool estopIsReleased();
 
 bool runTrajectoryMathSelfTest();
+bool runCommunicationProtocolSelfTest();
 void raiseFault(FaultCode fault);
 
 bool validateTargetFields(const TargetPose& target);
@@ -376,6 +496,16 @@ void setup()
 {
     Serial.begin(Config::SERIAL_BAUD);
 
+    digitalWrite(
+    Config::TEENSY_READY_PIN,
+    arduino::LOW
+);
+
+pinMode(
+    Config::TEENSY_READY_PIN,
+    arduino::OUTPUT
+);
+
     initializeSystem();
 
     if (!createRtosObjects())
@@ -388,6 +518,19 @@ void setup()
     Serial.println("FATAL: trajectory math self-test failed");
     stopOnStartupFailure();
     }
+
+    if (!runCommunicationProtocolSelfTest())
+    {
+        Serial.println(
+            "FATAL: HRP2 protocol self-test failed"
+        );
+
+        stopOnStartupFailure();
+    }
+
+    Serial.println(
+    "HRP2 protocol self-test passed"
+    );
 
     if (!createTasks())
     {
@@ -463,6 +606,7 @@ void initializeSystem() //Initializes only verified hardware interfaces, keeps m
 
 bool createRtosObjects()
 {
+    // Control mailboxes.
     targetMailbox =
         xQueueCreate(1, sizeof(TargetPose));
 
@@ -475,17 +619,43 @@ bool createRtosObjects()
     jointCommandMailbox =
         xQueueCreate(1, sizeof(JointCommand));
 
+    // Incoming communication mailboxes.
+    armRxMailbox =
+        xQueueCreate(1, sizeof(HubRxFrame));
+
+    fingerRxMailbox =
+        xQueueCreate(1, sizeof(HubRxFrame));
+
+    hubRxStatsMailbox =
+        xQueueCreate(1, sizeof(HubRxStatistics));
+
+    // Outgoing communication queues.
+    sensorTxMailbox =
+        xQueueCreate(1, sizeof(HRP2::Frame));
+
+    errorTxQueue =
+        xQueueCreate(
+            Config::HUB_ERROR_QUEUE_DEPTH,
+            sizeof(HRP2::Frame)
+        );
+
+    // Validate all allocations.
     if (
         targetMailbox == nullptr ||
         jointStateMailbox == nullptr ||
         jointGoalMailbox == nullptr ||
-        jointCommandMailbox == nullptr
+        jointCommandMailbox == nullptr ||
+        armRxMailbox == nullptr ||
+        fingerRxMailbox == nullptr ||
+        hubRxStatsMailbox == nullptr ||
+        sensorTxMailbox == nullptr ||
+        errorTxQueue == nullptr
     )
     {
         return false;
     }
 
-    // Put known invalid values in all mailboxes.
+    // Initialize control mailboxes.
     const TargetPose invalidTarget{};
     const JointState invalidJointState{};
     const JointCommand invalidJointCommand{};
@@ -511,6 +681,14 @@ bool createRtosObjects()
         &invalidJointCommand
     );
 
+    // Initialize communication statistics.
+    const HubRxStatistics initialStats{};
+
+    xQueueOverwrite(
+        hubRxStatsMailbox,
+        &initialStats
+    );
+
     return true;
 }
 
@@ -531,6 +709,20 @@ bool createTasks()
             4,
             &safetyTaskHandle
         ) != pdPASS
+    )
+    {
+        return false;
+    }
+
+    if (
+    xTaskCreate(
+        communicationTask,
+        "Comm",
+        Config::COMMUNICATION_STACK_DEPTH,
+        nullptr,
+        Config::COMMUNICATION_PRIORITY,
+        &communicationTaskHandle
+    ) != pdPASS
     )
     {
         return false;
@@ -616,9 +808,206 @@ bool createTasks()
     }
 }
 
+bool runCommunicationProtocolSelfTest()
+{
+    // Verify the standard CRC-32/ISO-HDLC test vector.
+    const uint8_t crcTest[] = {
+        '1', '2', '3', '4', '5',
+        '6', '7', '8', '9'
+    };
+
+    if (HRP2::crc32(crcTest, sizeof(crcTest)) !=
+        0xCBF43926u)
+    {
+        return false;
+    }
+
+    HRP2::Frame frame{};
+
+    // Verify error-frame encoding.
+    const uint8_t errorCode = 42;
+
+    if (!HRP2::encode(
+        frame,
+        HRP2::ERROR,
+        &errorCode,
+        sizeof(errorCode)))
+    {
+        return false;
+    }
+
+    const uint8_t expectedErrorFrame[] = {
+        0x48, 0x52, 0x50, 0x32,
+        0x03,
+        0x01, 0x00,
+        0x2A,
+        0xB1, 0x11, 0xB3, 0x34
+    };
+
+    if (frame.length != sizeof(expectedErrorFrame) ||
+        memcmp(
+            frame.bytes,
+            expectedErrorFrame,
+            sizeof(expectedErrorFrame)
+        ) != 0)
+    {
+        return false;
+    }
+
+    if (HRP2::validate(frame.bytes, frame.length) !=
+        HRP2::Validation::Valid)
+    {
+        return false;
+    }
+
+    // Corrupt one payload byte.
+    frame.bytes[HRP2::HEADER_SIZE] ^= 0x01;
+
+    if (HRP2::validate(frame.bytes, frame.length) !=
+        HRP2::Validation::BadCrc)
+    {
+        return false;
+    }
+
+    // Verify the ARM dataset allocation.
+    uint8_t armPayload[HRP2::ARM_PAYLOAD]{};
+
+    if (!HRP2::encode(
+        frame,
+        HRP2::ARM,
+        armPayload,
+        sizeof(armPayload)) ||
+        frame.length != 99)
+    {
+        return false;
+    }
+
+    // Verify the FINGER dataset allocation.
+    uint8_t fingerPayload[HRP2::FINGER_PAYLOAD]{};
+
+    if (!HRP2::encode(
+        frame,
+        HRP2::FINGER,
+        fingerPayload,
+        sizeof(fingerPayload)) ||
+        frame.length != 47)
+    {
+        return false;
+    }
+
+    // Verify maximum-sized SENSOR frame.
+    uint8_t sensorPayload[HRP2::MAX_PAYLOAD]{};
+
+    if (!HRP2::encode(
+        frame,
+        HRP2::SENSOR,
+        sensorPayload,
+        sizeof(sensorPayload)) ||
+        frame.length != HRP2::MAX_FRAME)
+    {
+        return false;
+    }
+
+    // Verify all 252 reserved identifiers.
+    // Use uint16_t to prevent rollover at 255.
+    for (uint16_t id = 4;
+         id <= HRP2::MAX_DATASET_ID;
+         ++id)
+    {
+        uint8_t header[HRP2::HEADER_SIZE] = {
+            'H', 'R', 'P', '2',
+            static_cast<uint8_t>(id),
+            1, 0
+        };
+
+        if (HRP2::validateHeader(header) !=
+            HRP2::Validation::ReservedId)
+        {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 // ============================================================
 // RTOS tasks
 // ============================================================
+
+void communicationTask(void*)
+{
+    HubCommunication::initialize();
+
+    TickType_t previousWakeTime =
+        xTaskGetTickCount();
+
+    while (true)
+    {
+        HubCommunication::serviceRx();
+
+        HubCommunication::serviceTx();
+
+if (Config::COMMUNICATION_TEST_MODE &&
+    Serial.available() > 0)
+{
+    const int command = Serial.read();
+
+    if (command == 'e')
+    {
+        const bool queued =
+            HubCommunication::publishError(42);
+
+        Serial.println(
+            queued
+                ? "Test error queued"
+                : "Test error rejected"
+        );
+    }
+    else if (command == 's')
+    {
+        static uint32_t testSequence = 0;
+
+        uint8_t payload[
+            HRP2::METADATA_SIZE + 4
+        ]{};
+
+        // Test session token.
+        HRP2::write32(payload + 0, 0x12345678u);
+
+        // Sequence number.
+        HRP2::write32(payload + 4, testSequence++);
+
+        // Producer timestamp.
+        HRP2::write32(payload + 8, millis());
+
+        // Synthetic sensor value.
+        HRP2::write32(payload + 12, 12345u);
+
+        HRP2::Frame frame{};
+
+        const bool queued =
+            HRP2::encode(
+                frame,
+                HRP2::SENSOR,
+                payload,
+                sizeof(payload)
+            ) &&
+            HubCommunication::publishSensorFrame(frame);
+
+        Serial.println(
+            queued
+                ? "Test sensor queued"
+                : "Test sensor rejected"
+        );
+    }
+}
+
+        vTaskDelayUntil(
+            &previousWakeTime,
+            Config::COMMUNICATION_PERIOD
+        );
+    }
+}
 
 void safetyTask(void*)
 {
@@ -1181,6 +1570,49 @@ void diagnosticTask(void*)
             Serial.println("INVALID");
         }
 
+        HubRxStatistics commStats{};
+        Serial.print("HRP2 TX | SENSOR: ");
+        Serial.print(commStats.sensorFramesSent);
+
+        Serial.print(" | ERROR: ");
+        Serial.print(commStats.errorFramesSent);
+
+        Serial.print(" | Bytes: ");
+        Serial.println(commStats.bytesSent);
+
+if (
+    xQueuePeek(
+        hubRxStatsMailbox,
+        &commStats,
+        0
+    ) == pdPASS
+)
+{
+    Serial.print("HRP2 | ARM: ");
+    Serial.print(commStats.armFrames);
+
+    Serial.print(" | FINGER: ");
+    Serial.print(commStats.fingerFrames);
+
+    Serial.print(" | Header errors: ");
+    Serial.print(commStats.badHeaders);
+
+    Serial.print(" | CRC errors: ");
+    Serial.print(commStats.badCrc);
+
+    Serial.print(" | Reserved IDs: ");
+    Serial.print(commStats.reservedIds);
+
+    Serial.print(" | Wrong direction: ");
+    Serial.print(commStats.wrongDirection);
+
+    Serial.print(" | Timeouts: ");
+    Serial.print(commStats.partialTimeouts);
+
+    Serial.print(" | Discarded bytes: ");
+    Serial.println(commStats.discardedBytes);
+}
+
         vTaskDelayUntil(
             &previousWakeTime,
             Config::DIAGNOSTIC_PERIOD
@@ -1257,6 +1689,542 @@ bool publishJointState(JointState state)
         ) == pdPASS;
 }
 
+
+// ============================================================
+// HRP2 communication interface
+// ============================================================
+
+namespace HubCommunication
+{
+    // Additional memory for the Teensy hardware UART driver.
+    static uint8_t rxStorage[Config::HUB_RX_BUFFER_SIZE];
+    // Additional UART transmit storage.
+    static uint8_t txStorage[Config::HUB_TX_BUFFER_SIZE];
+
+    // Frame currently being transmitted.
+    static HRP2::Frame txFrame{};
+
+    static size_t txOffset = 0;
+
+    static bool txActive = false;
+
+    // Driver capacity when its software TX buffer is empty.
+    static int txIdleCapacity = 0;
+    // Current UART frame reconstruction buffer.
+    static HRP2::Frame rxFrame{};
+
+    static HubRxStatistics statistics{};
+
+    static uint32_t lastByteMs = 0;
+
+    // --------------------------------------------------------
+    // UART initialization
+    // --------------------------------------------------------
+
+    void initialize()
+{
+    Serial1.addMemoryForRead(
+        rxStorage,
+        sizeof(rxStorage)
+    );
+
+    Serial1.addMemoryForWrite(
+        txStorage,
+        sizeof(txStorage)
+    );
+
+    Serial1.begin(Config::HUB_UART_BAUD);
+
+    txIdleCapacity =
+        Serial1.availableForWrite();
+
+    // Configure the Nano READY input only
+    // after an actual GPIO has been assigned.
+    if (Config::NANO_READY_PIN >= 0)
+    {
+        pinMode(
+            Config::NANO_READY_PIN,
+            arduino::INPUT_PULLDOWN
+        );
+    }
+}
+
+    // --------------------------------------------------------
+    // Receiver readiness
+    // --------------------------------------------------------
+
+    void updateReady()
+    {
+        const int occupied = Serial1.available();
+
+        const bool ready =
+            occupied >= 0 &&
+            static_cast<size_t>(occupied) <=
+                Config::HUB_RX_BUFFER_SIZE -
+                Config::HUB_RX_HEADROOM;
+
+        digitalWrite(
+            Config::TEENSY_READY_PIN,
+            ready ? arduino::HIGH : arduino::LOW
+        );
+    }
+    bool nanoIsReady()
+    {
+        if (Config::NANO_READY_PIN < 0)
+        {
+            return false;
+        }
+
+        return digitalRead(
+            Config::NANO_READY_PIN
+        ) == arduino::HIGH;
+    }
+    // --------------------------------------------------------
+    // Remove processed or invalid bytes
+    // --------------------------------------------------------
+
+    void removePrefix(size_t count)
+    {
+        if (count >= rxFrame.length)
+        {
+            rxFrame.length = 0;
+            return;
+        }
+
+        rxFrame.length -= count;
+
+        memmove(
+            rxFrame.bytes,
+            rxFrame.bytes + count,
+            rxFrame.length
+        );
+    }
+
+    void discardByte()
+    {
+        removePrefix(1);
+        ++statistics.discardedBytes;
+    }
+
+    // --------------------------------------------------------
+    // Route complete validated frames
+    // --------------------------------------------------------
+
+    void routeFrame(
+        const uint8_t* bytes,
+        size_t length
+    )
+    {
+        HubRxFrame received{};
+
+        received.frame.length = length;
+        received.receivedAtMs = millis();
+
+        memcpy(
+            received.frame.bytes,
+            bytes,
+            length
+        );
+
+        const uint8_t datasetId = bytes[4];
+
+        switch (datasetId)
+        {
+            case HRP2::ARM:
+
+                xQueueOverwrite(
+                    armRxMailbox,
+                    &received
+                );
+
+                ++statistics.armFrames;
+                break;
+
+            case HRP2::FINGER:
+
+                xQueueOverwrite(
+                    fingerRxMailbox,
+                    &received
+                );
+
+                ++statistics.fingerFrames;
+                break;
+
+            default:
+
+                // SENSOR and ERROR are not downstream
+                // datasets from the current Nano hub.
+                ++statistics.wrongDirection;
+                break;
+        }
+    }
+
+    // --------------------------------------------------------
+    // Reconstruct and validate HRP2 frames
+    // --------------------------------------------------------
+
+    void parseRxBuffer()
+    {
+        while (rxFrame.length >= sizeof(HRP2::MAGIC))
+        {
+            // Search for the HRP2 signature.
+            if (
+                memcmp(
+                    rxFrame.bytes,
+                    HRP2::MAGIC,
+                    sizeof(HRP2::MAGIC)
+                ) != 0
+            )
+            {
+                discardByte();
+                continue;
+            }
+
+            // Wait until the complete header is available.
+            if (rxFrame.length < HRP2::HEADER_SIZE)
+            {
+                return;
+            }
+
+            const HRP2::Validation headerResult =
+                HRP2::validateHeader(rxFrame.bytes);
+
+            if (headerResult != HRP2::Validation::Valid)
+            {
+                if (
+                    headerResult ==
+                    HRP2::Validation::ReservedId
+                )
+                {
+                    ++statistics.reservedIds;
+                }
+                else
+                {
+                    ++statistics.badHeaders;
+                }
+
+                discardByte();
+                continue;
+            }
+
+            const uint16_t payloadLength =
+                HRP2::read16(rxFrame.bytes + 5);
+
+            const size_t expectedLength =
+                HRP2::HEADER_SIZE +
+                payloadLength +
+                HRP2::CRC_SIZE;
+
+            // Wait for the remaining payload and CRC.
+            if (rxFrame.length < expectedLength)
+            {
+                return;
+            }
+
+            const HRP2::Validation result =
+                HRP2::validate(
+                    rxFrame.bytes,
+                    expectedLength
+                );
+
+            if (result != HRP2::Validation::Valid)
+            {
+                if (result == HRP2::Validation::BadCrc)
+                {
+                    ++statistics.badCrc;
+                }
+                else
+                {
+                    ++statistics.badHeaders;
+                }
+
+                discardByte();
+                continue;
+            }
+
+            // Publish only complete and validated frames.
+            routeFrame(
+                rxFrame.bytes,
+                expectedLength
+            );
+
+            removePrefix(expectedLength);
+        }
+    }
+
+    // --------------------------------------------------------
+    // Service the UART receiver
+    // --------------------------------------------------------
+
+    void serviceRx()
+    {
+        updateReady();
+
+        const uint32_t nowMs = millis();
+
+        // Recover from interrupted or incomplete frames.
+        if (
+            rxFrame.length != 0 &&
+            Serial1.available() == 0 &&
+            uint32_t(nowMs - lastByteMs) >
+                Config::HUB_RX_TIMEOUT_MS
+        )
+        {
+            ++statistics.partialTimeouts;
+
+            discardByte();
+
+            // Attempt to recover an embedded valid frame.
+            parseRxBuffer();
+
+            statistics.discardedBytes += rxFrame.length;
+            rxFrame.length = 0;
+        }
+
+        for (
+            size_t count = 0;
+            count < Config::HUB_RX_BYTES_PER_PASS;
+            ++count
+        )
+        {
+            const int value = Serial1.read();
+
+            if (value < 0)
+            {
+                break;
+            }
+
+            // Defensive protection against buffer overflow.
+            if (rxFrame.length >= HRP2::MAX_FRAME)
+            {
+                discardByte();
+            }
+
+            rxFrame.bytes[rxFrame.length++] =
+                static_cast<uint8_t>(value);
+
+            lastByteMs = millis();
+
+            parseRxBuffer();
+        }
+
+        updateReady();
+
+        xQueueOverwrite(
+            hubRxStatsMailbox,
+            &statistics
+        );
+    }
+
+    // --------------------------------------------------------
+// Publish a complete sensor frame.
+// --------------------------------------------------------
+
+bool publishSensorFrame(
+    const HRP2::Frame& frame
+)
+{
+    if (sensorTxMailbox == nullptr)
+    {
+        return false;
+    }
+
+    if (
+        HRP2::validate(
+            frame.bytes,
+            frame.length
+        ) != HRP2::Validation::Valid ||
+        frame.bytes[4] != HRP2::SENSOR
+    )
+    {
+        return false;
+    }
+
+    return xQueueOverwrite(
+        sensorTxMailbox,
+        &frame
+    ) == pdPASS;
+}
+
+// --------------------------------------------------------
+// Publish a complete error frame.
+// --------------------------------------------------------
+
+bool publishErrorFrame(
+    const HRP2::Frame& frame
+)
+{
+    if (errorTxQueue == nullptr)
+    {
+        return false;
+    }
+
+    if (
+        HRP2::validate(
+            frame.bytes,
+            frame.length
+        ) != HRP2::Validation::Valid ||
+        frame.bytes[4] != HRP2::ERROR
+    )
+    {
+        return false;
+    }
+
+    return xQueueSend(
+        errorTxQueue,
+        &frame,
+        0
+    ) == pdPASS;
+}
+
+// --------------------------------------------------------
+// Generate a local Teensy error report.
+// --------------------------------------------------------
+
+bool publishError(uint8_t errorCode)
+    {
+        HRP2::Frame frame{};
+
+        if (!HRP2::encode(
+            frame,
+            HRP2::ERROR,
+            &errorCode,
+            sizeof(errorCode)
+        ))
+        {
+            return false;
+        }
+
+        return publishErrorFrame(frame);
+    }
+    // --------------------------------------------------------
+// Determine whether UART transmission has completed.
+// --------------------------------------------------------
+
+bool uartTxComplete()
+{
+    // Verify that the software transmit buffer is empty.
+    if (
+        Serial1.availableForWrite() !=
+        txIdleCapacity
+    )
+    {
+        return false;
+    }
+
+    // Serial1 on Teensy 4.1 uses LPUART6.
+    // TC indicates that physical transmission is complete.
+    return
+        (IMXRT_LPUART6.STAT & LPUART_STAT_TC) != 0;
+}
+
+// --------------------------------------------------------
+// Service outgoing UART frames.
+// --------------------------------------------------------
+
+void serviceTx()
+    {
+        // Wait for the previous frame to physically finish.
+        if (
+            txActive &&
+            txOffset == txFrame.length
+        )
+        {
+            if (!uartTxComplete())
+            {
+                return;
+            }
+            if (txFrame.bytes[4] == HRP2::SENSOR)
+            {
+                ++statistics.sensorFramesSent;
+            }
+            else if (txFrame.bytes[4] == HRP2::ERROR)
+            {
+                ++statistics.errorFramesSent;
+            }
+
+            statistics.bytesSent += txFrame.length;
+            txActive = false;
+            txOffset = 0;
+        }
+
+        // Select a new outgoing frame.
+        if (!txActive)
+        {
+            if (!nanoIsReady())
+            {
+                return;
+            }
+
+            if (
+                Serial1.availableForWrite() <
+                static_cast<int>(HRP2::MAX_FRAME)
+            )
+            {
+                return;
+            }
+
+            // Give pending error events priority.
+            if (
+                xQueueReceive(
+                    errorTxQueue,
+                    &txFrame,
+                    0
+                ) != pdPASS
+            )
+            {
+                // Otherwise send the newest sensor dataset.
+                if (
+                    xQueueReceive(
+                        sensorTxMailbox,
+                        &txFrame,
+                        0
+                    ) != pdPASS
+                )
+                {
+                    return;
+                }
+            }
+
+            txOffset = 0;
+            txActive = true;
+        }
+
+        // Check readiness again before starting transmission.
+        if (
+            txOffset == 0 &&
+            !nanoIsReady()
+        )
+        {
+            return;
+        }
+
+        const int capacity =
+            Serial1.availableForWrite();
+
+        if (capacity <= 0)
+        {
+            return;
+        }
+
+        size_t count =
+            txFrame.length - txOffset;
+
+        if (
+            count >
+            static_cast<size_t>(capacity)
+        )
+        {
+            count =
+                static_cast<size_t>(capacity);
+        }
+
+        txOffset += Serial1.write(
+            txFrame.bytes + txOffset,
+            count
+        );
+    }
+} // namespace HubCommunication
 // ============================================================
 // Protected system-state access
 // ============================================================
@@ -2452,16 +3420,15 @@ namespace ArmBus
     // Empty mapping intentionally fails validation.
 
 constexpr MotorMap mapping[7] = {
-    // ID, Protocol, Direction, Motor/Joint ratio
-    // zeroDeg and raw motor limits remain uncalibrated.
+    // ID, Protocol, Direction, Reduction, Zero, Min, Max
 
-    {1, 2, -1, 5.0f},            // Q1 - Shoulder
-    {2, 2, -1, 5.0f},            // Q2 - Shoulder
-    {3, 2, -1, 1.0f},            // Q3 - Reversed from V1
-    {4, 1, +1, 3.0f},            // Q4 - 3:1 reduction
-    {5, 1, -1, 1.0f},            // Q5 - Reversed from V1
-    {6, 1, -1, 4.0f},            // Q6 - Wrist
-    {7, 1, -1, 4.0f}             // Q7 - Wrist
+    {1, 2, -1, 5.0f, 0.0f, 0.0f, 0.0f}, // Q1
+    {2, 2, -1, 5.0f, 0.0f, 0.0f, 0.0f}, // Q2
+    {3, 2, -1, 1.0f, 0.0f, 0.0f, 0.0f}, // Q3
+    {4, 1, +1, 3.0f, 0.0f, 0.0f, 0.0f}, // Q4
+    {5, 1, -1, 1.0f, 0.0f, 0.0f, 0.0f}, // Q5
+    {6, 1, -1, 4.0f, 0.0f, 0.0f, 0.0f}, // Q6
+    {7, 1, -1, 4.0f, 0.0f, 0.0f, 0.0f}  // Q7
 };
 
 
