@@ -72,6 +72,14 @@ struct Counters {
   uint32_t maxLoopUs = 0;
 } counters;
 
+struct UartHardwareCounters {
+  std::atomic<uint32_t> bufferFull{0};
+  std::atomic<uint32_t> fifoOverflow{0};
+  std::atomic<uint32_t> frameErrors{0};
+  std::atomic<uint32_t> parityErrors{0};
+  std::atomic<uint32_t> breakErrors{0};
+} uartHardwareCounters;
+
 struct ErrorEvent { uint32_t receivedMs = 0; uint8_t code = 0; };
 ErrorEvent errorLog[Config::ERROR_LOG_SLOTS];
 uint8_t errorHead = 0, errorCount = 0;
@@ -82,7 +90,7 @@ enum class LinkEvent : uint8_t { ApUp, ApDown, PeerUp, PeerDown, SocketDown, Rea
 struct LinkReport { uint32_t receivedMs = 0; LinkEvent event = LinkEvent::ApDown; };
 LinkReport linkLog[Config::LINK_LOG_SLOTS];
 uint8_t linkHead = 0, linkCount = 0;
-char usbLine[384] = {};
+char usbLine[768] = {};
 size_t usbLength = 0, usbOffset = 0;
 uint32_t lastStatusMs = 0;
 
@@ -94,6 +102,11 @@ IPAddress peerAddress;
 uint16_t peerPort = 0;
 uint32_t lastUdpMs = 0, lastUartMs = 0;
 bool seenUart = false;
+uint32_t lastUartTxMs = 0;
+uint32_t lastUdpTxMs = 0;
+
+bool seenUartTx = false;
+bool seenUdpTx = false;
 bool wifiAttempted = false, socketAttempted = false;
 uint32_t lastWifiAttemptMs = 0, lastSocketAttemptMs = 0, lastHealthMs = 0;
 
@@ -101,6 +114,7 @@ Frame uartRx, uartTx;
 size_t uartTxOffset = 0;
 bool uartTxActive = false;
 uint8_t nextUartDataset = 0;
+uint8_t uartTxSlot = 0;
 uint32_t uartLastByteMs = 0;
 bool uartInitialized = false, readyPinOkay = false;
 
@@ -143,6 +157,7 @@ void resetPeer() {
   if (peerKnown) { ++counters.peerChanges; logLink(LinkEvent::PeerDown); }
   peerKnown = false;
   peerPort = 0;
+  seenUdpTx = false;
   // Drop obsolete unsent traffic from the old connection in both directions.
   // A UART frame already started stays immutable and finishes normally.
   for (PendingFrame& slot : toTeensy) slot.pending = false;
@@ -172,40 +187,104 @@ bool validated(const Frame& frame) {
   return false;
 }
 
-void forwardValidatedFrame(const Frame& frame, bool fromUdp, IPAddress address, uint16_t port) {
-  uint8_t id = frame.bytes[4];
-  // Fixed paths. Wearable errors terminate at the hub display/log. Robot errors
-  // also continue upstream. Reject data arriving against its assigned direction.
-  if ((fromUdp && id == HRP2::SENSOR) ||
-      (!fromUdp && (id == HRP2::ARM || id == HRP2::FINGER)) ||
+void forwardValidatedFrame(
+    const Frame& frame,
+    bool fromUdp,
+    IPAddress address,
+    uint16_t port
+) {
+  const uint8_t id = frame.bytes[4];
+
+  PendingFrame* target = nullptr;
+  bool errorFrame = false;
+
+  // Explicit dataset routing.
+  switch (id) {
+
+    case HRP2::ARM:
+      if (fromUdp)
+        target = &toTeensy[0];
+      break;
+
+    case HRP2::FINGER:
+      if (fromUdp)
+        target = &toTeensy[1];
+      break;
+
+    case HRP2::SENSOR:
+      if (!fromUdp)
+        target = &toWearableSensor;
+      break;
+
+    case HRP2::ERROR:
+      errorFrame = true;
+      break;
+
+    default:
+      ++counters.invalid;
+      ++counters.unsupported;
+      return;
+  }
+
+  // Reject unsupported transmission directions.
+  if ((!target && !errorFrame) ||
       (fromUdp && port == 0)) {
     ++counters.wrongDirection;
     return;
   }
+
+  // Update the state of the incoming interface.
   if (fromUdp) {
-    if (peerKnown && (address != peerAddress || port != peerPort)) resetPeer();
-    if (!peerKnown) { ++counters.peerChanges; logLink(LinkEvent::PeerUp); }
+
+    if (peerKnown &&
+        (address != peerAddress || port != peerPort))
+      resetPeer();
+
+    if (!peerKnown) {
+      ++counters.peerChanges;
+      logLink(LinkEvent::PeerUp);
+    }
+
     peerKnown = true;
     peerAddress = address;
     peerPort = port;
     lastUdpMs = millis();
     ++counters.udpAccepted;
-    if (id == HRP2::ERROR) retainError(frame);
-    else publish(toTeensy[id], frame); // Only ARM=0 and FINGER=1 can reach here.
+
   } else {
+
     seenUart = true;
     lastUartMs = millis();
     ++counters.uartAccepted;
-    if (id == HRP2::SENSOR) publish(toWearableSensor, frame);
-    else {
-      retainError(frame);
-      if (toWearableErrors.count == Config::ERROR_FORWARD_SLOTS) {
-        ++counters.errorForwardLost; // Preserve earlier unsent error events.
-      } else {
-        uint8_t tail = (toWearableErrors.head + toWearableErrors.count) % Config::ERROR_FORWARD_SLOTS;
-        toWearableErrors.frames[tail] = frame;
-        ++toWearableErrors.count;
-      }
+  }
+
+  // Continuous datasets use latest-value buffering.
+  if (target != nullptr) {
+    publish(*target, frame);
+    return;
+  }
+
+  // All error frames are retained locally.
+  retainError(frame);
+
+  // Robot-side errors are additionally forwarded
+  // toward the wearable.
+  if (!fromUdp) {
+
+    if (toWearableErrors.count ==
+        Config::ERROR_FORWARD_SLOTS) {
+
+      ++counters.errorForwardLost;
+
+    } else {
+
+      uint8_t tail =
+          (toWearableErrors.head +
+           toWearableErrors.count) %
+          Config::ERROR_FORWARD_SLOTS;
+
+      toWearableErrors.frames[tail] = frame;
+      ++toWearableErrors.count;
     }
   }
 }
@@ -218,6 +297,9 @@ void serviceUartTx() {
     if (uart_wait_tx_done(UART_NUM_0, 0) != ESP_OK) return;
     uartTxActive = false;
     ++counters.uartFramesSent;
+
+    lastUartTxMs = millis();
+    seenUartTx = true;
   }
   int capacity = Serial0.availableForWrite();
   if (capacity <= 0) return;
@@ -226,6 +308,7 @@ void serviceUartTx() {
     for (uint8_t count = 0; count < 2; ++count) {
       uint8_t id = (nextUartDataset + count) % 2;
       if (!toTeensy[id].pending) continue;
+      uartTxSlot = id;
       uartTx = toTeensy[id].frame;
       toTeensy[id].pending = false;
       nextUartDataset = (id + 1) % 2;
@@ -238,7 +321,7 @@ void serviceUartTx() {
   // A zero-byte write has not started a frame. Continue honoring READY, and
   // replace such an unstarted snapshot if a more recent value has arrived.
   if (uartTxOffset == 0) {
-    PendingFrame& slot = toTeensy[uartTx.bytes[4]];
+    PendingFrame& slot = toTeensy[uartTxSlot];
     if (slot.pending) { uartTx = slot.frame; slot.pending = false; }
     if (digitalRead(Config::TEENSY_READY) != HIGH) return;
   }
@@ -347,6 +430,10 @@ bool sendUdp(const Frame& frame) {
   bool sent = udp.endPacket() == 1;
   if (count != frame.length || !sent) { socketFailed(); return false; }
   ++counters.udpFramesSent;
+
+  lastUdpTxMs = millis();
+  seenUdpTx = true;
+
   return true;
 }
 
@@ -430,7 +517,10 @@ void showCode(uint8_t left, uint8_t right) {
 void serviceDisplayAndLeds() {
   uint32_t now = millis();
   bool udpAlive = peerKnown && uint32_t(now - lastUdpMs) < Config::LINK_ACTIVITY_MS;
-  bool uartAlive = seenUart && uint32_t(now - lastUartMs) < Config::LINK_ACTIVITY_MS;
+  bool uartRxRecent = seenUart && uint32_t(now - lastUartMs) < Config::LINK_ACTIVITY_MS;
+  bool uartTxRecent = seenUartTx && uint32_t(now - lastUartTxMs) < Config::LINK_ACTIVITY_MS;
+bool uartAlive = uartInitialized &&
+    (uartRxRecent || uartTxRecent);
   // Latest received error persists across link changes. 00 is displayed as 00.
   if (hasDisplayedError) showCode(displayedError / 10, displayedError % 10);
   else if (!apReady || !socketReady) showCode(13, 1); // Baseline E1 link glyph.
@@ -473,26 +563,104 @@ void serviceUsbReports() {
                         (unsigned long)report.receivedMs, linkName(report.event));
       linkHead = (linkHead + 1) % Config::LINK_LOG_SLOTS;
       --linkCount;
-    } else if (Config::DIAGNOSTIC_LEVEL >= 2 &&
-               uint32_t(millis() - lastStatusMs) >= Config::DIAGNOSTIC_PERIOD_MS) {
-      lastStatusMs = millis();
-      length = snprintf(usbLine, sizeof(usbLine),
-          "udp_rx=%lu uart_rx=%lu uart_tx=%lu udp_tx=%lu bad=%lu crc=%lu reserved=%lu dir=%lu replace=%lu err=%lu log_lost=%lu forward_lost=%lu link_lost=%lu timeout=%lu wifi_retry=%lu socket_fail=%lu loop_us=%lu nano_ready_pin=%d teensy_ready=%d nano_ready=%d pending_arm=%d pending_finger=%d\n",
-          (unsigned long)counters.udpAccepted, (unsigned long)counters.uartAccepted,
-          (unsigned long)counters.uartFramesSent, (unsigned long)counters.udpFramesSent,
-          (unsigned long)counters.invalid, (unsigned long)counters.crcErrors,
-          (unsigned long)counters.unsupported, (unsigned long)counters.wrongDirection,
-          (unsigned long)counters.replaced, (unsigned long)counters.errorEvents,
-          (unsigned long)counters.errorLogLost, (unsigned long)counters.errorForwardLost,
-          (unsigned long)counters.linkLogLost, (unsigned long)counters.uartTimeouts,
-          (unsigned long)counters.wifiRetries, (unsigned long)counters.socketFailures,
-          (unsigned long)counters.maxLoopUs,
-Config::NANO_READY,
-digitalRead(Config::TEENSY_READY),
-readyPinOkay ? digitalRead(Config::NANO_READY) : 0,
-int(toTeensy[0].pending),
-int(toTeensy[1].pending));
-    }
+    } else if (
+    Config::DIAGNOSTIC_LEVEL >= 2 &&
+    uint32_t(millis() - lastStatusMs) >=
+        Config::DIAGNOSTIC_PERIOD_MS
+) {
+
+  const uint32_t now = millis();
+  lastStatusMs = now;
+
+  length = snprintf(
+      usbLine,
+      sizeof(usbLine),
+
+      "udp_rx=%lu uart_rx=%lu uart_tx=%lu udp_tx=%lu "
+      "bad=%lu crc=%lu reserved=%lu dir=%lu "
+      "replace=%lu err=%lu log_lost=%lu "
+      "forward_lost=%lu link_lost=%lu timeout=%lu "
+      "wifi_retry=%lu socket_fail=%lu loop_us=%lu "
+      "nano_ready_pin=%d teensy_ready=%d nano_ready=%d "
+      "pending_arm=%d pending_finger=%d "
+      "uart_init=%d uart_tx_active=%d "
+      "uart_rx_recent=%d uart_tx_recent=%d "
+      "udp_rx_recent=%d udp_tx_recent=%d "
+      "uart_rx_queued=%d "
+      "buf_full=%lu fifo_ovf=%lu frame_err=%lu "
+      "parity_err=%lu break_err=%lu\n",
+
+      (unsigned long)counters.udpAccepted,
+      (unsigned long)counters.uartAccepted,
+      (unsigned long)counters.uartFramesSent,
+      (unsigned long)counters.udpFramesSent,
+
+      (unsigned long)counters.invalid,
+      (unsigned long)counters.crcErrors,
+      (unsigned long)counters.unsupported,
+      (unsigned long)counters.wrongDirection,
+
+      (unsigned long)counters.replaced,
+      (unsigned long)counters.errorEvents,
+      (unsigned long)counters.errorLogLost,
+      (unsigned long)counters.errorForwardLost,
+      (unsigned long)counters.linkLogLost,
+      (unsigned long)counters.uartTimeouts,
+
+      (unsigned long)counters.wifiRetries,
+      (unsigned long)counters.socketFailures,
+      (unsigned long)counters.maxLoopUs,
+
+      Config::NANO_READY,
+      digitalRead(Config::TEENSY_READY),
+      readyPinOkay ?
+          digitalRead(Config::NANO_READY) : 0,
+
+      int(toTeensy[0].pending),
+      int(toTeensy[1].pending),
+
+      int(uartInitialized),
+      int(uartTxActive),
+
+      int(seenUart &&
+          uint32_t(now - lastUartMs) <
+          Config::LINK_ACTIVITY_MS),
+
+      int(seenUartTx &&
+          uint32_t(now - lastUartTxMs) <
+          Config::LINK_ACTIVITY_MS),
+
+      int(peerKnown &&
+          uint32_t(now - lastUdpMs) <
+          Config::LINK_ACTIVITY_MS),
+
+      int(peerKnown && seenUdpTx &&
+          uint32_t(now - lastUdpTxMs) <
+          Config::LINK_ACTIVITY_MS),
+
+      uartInitialized ? Serial0.available() : 0,
+
+      (unsigned long)
+          uartHardwareCounters.bufferFull.load(
+              std::memory_order_relaxed),
+
+      (unsigned long)
+          uartHardwareCounters.fifoOverflow.load(
+              std::memory_order_relaxed),
+
+      (unsigned long)
+          uartHardwareCounters.frameErrors.load(
+              std::memory_order_relaxed),
+
+      (unsigned long)
+          uartHardwareCounters.parityErrors.load(
+              std::memory_order_relaxed),
+
+      (unsigned long)
+          uartHardwareCounters.breakErrors.load(
+              std::memory_order_relaxed)
+  );
+}
     if (length > 0 && size_t(length) < sizeof(usbLine)) usbLength = size_t(length);
   }
   if (usbLength == 0) return;
@@ -515,6 +683,40 @@ bool readyPinIsUsable() {
         Config::NANO_READY == Config::DISPLAY_TENS[i]) return false;
   }
   return true; // Logical collision check only; physical assignment needs confirmation.
+}
+
+void onUartReceiveError(hardwareSerial_error_t error) {
+
+  switch (error) {
+
+    case UART_BUFFER_FULL_ERROR:
+      uartHardwareCounters.bufferFull.fetch_add(
+          1, std::memory_order_relaxed);
+      break;
+
+    case UART_FIFO_OVF_ERROR:
+      uartHardwareCounters.fifoOverflow.fetch_add(
+          1, std::memory_order_relaxed);
+      break;
+
+    case UART_FRAME_ERROR:
+      uartHardwareCounters.frameErrors.fetch_add(
+          1, std::memory_order_relaxed);
+      break;
+
+    case UART_PARITY_ERROR:
+      uartHardwareCounters.parityErrors.fetch_add(
+          1, std::memory_order_relaxed);
+      break;
+
+    case UART_BREAK_ERROR:
+      uartHardwareCounters.breakErrors.fetch_add(
+          1, std::memory_order_relaxed);
+      break;
+
+    default:
+      break;
+  }
 }
 
 void setup() {
@@ -548,7 +750,11 @@ void setup() {
   Serial0.begin(Config::UART_BAUD);
   uartInitialized = rxSize >= Config::UART_RX_BYTES && txSize >= Config::UART_TX_BYTES &&
                     uart_is_driver_installed(UART_NUM_0);
-  if (!uartInitialized) logLink(LinkEvent::UartUnavailable);
+  if (!uartInitialized) {
+  logLink(LinkEvent::UartUnavailable);
+} else {
+  Serial0.onReceiveError(onUartReceiveError);
+}
   serviceWifi();
   updateNanoReady();
 }
