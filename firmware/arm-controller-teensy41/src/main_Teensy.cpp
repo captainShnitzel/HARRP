@@ -8,6 +8,7 @@
 #include "arduino_freertos.h"
 #include "queue.h"
 #include "Dynamixel2Arduino.h"
+#include "HARRPArmDataset.h"
 
 
 
@@ -99,6 +100,12 @@ constexpr uint8_t ALL_JOINTS_ONLINE_MASK = 0x7F;
 
 // A remote sender cannot keep a target valid indefinitely.
 constexpr uint32_t MAX_TARGET_VALIDITY_MS = 250;
+constexpr float TARGET_LINEAR_VELOCITY_M_S = 0.10f;
+constexpr float TARGET_ANGULAR_VELOCITY_RAD_S = 0.50f;
+
+constexpr uint8_t UPPER_ARM_VALID = 0x01;
+constexpr uint8_t FOREARM_VALID   = 0x02;
+constexpr uint8_t PALM_VALID      = 0x04;
 
 // A joint command must be regenerated regularly.
 constexpr uint32_t JOINT_COMMAND_VALIDITY_MS = 50;
@@ -210,28 +217,39 @@ struct Quaternion
     float z;
 };
 
+
 struct TargetPose
 {
-    // Position in metres, expressed in the robot base frame.
+    // Position in metres, expressed in robot base frame.
     Vector3 position;
 
-    // Unit quaternion, also expressed in the robot base frame.
+    // Desired end-effector orientation.
     Quaternion orientation;
+
+    // Optional user posture preferences.
+    Quaternion upperArmOrientation;
+    Quaternion forearmOrientation;
+    Quaternion palmOrientation;
+
+    // Indicates which posture quaternions are available.
+    uint8_t postureValidMask;
 
     float maximumLinearVelocity;   // m/s
     float maximumAngularVelocity;  // rad/s
 
+    uint32_t sessionToken;
     uint32_t sequence;
 
-    // Timestamp supplied by the sender. Diagnostic use only.
+    // Producer-local timestamp, diagnostic use only.
     uint32_t sourceTimestampMs;
 
-    // Assigned locally by the Teensy after receiving the target.
+    // Local Teensy reception timestamp.
     uint32_t receivedAtMs;
 
     uint32_t validityMs;
     bool valid;
 };
+
 
 struct JointState
 {
@@ -465,6 +483,7 @@ bool movementPermitted(
 );
 
 bool publishTarget(TargetPose target);
+void processArmRxMailbox();
 bool publishJointState(JointState state);
 
 bool calculateInverseKinematics(
@@ -870,17 +889,88 @@ bool runCommunicationProtocolSelfTest()
     }
 
     // Verify the ARM dataset allocation.
-    uint8_t armPayload[HRP2::ARM_PAYLOAD]{};
+    
+// Verify ARM application-level encoding and decoding.
 
-    if (!HRP2::encode(
-        frame,
-        HRP2::ARM,
-        armPayload,
-        sizeof(armPayload)) ||
-        frame.length != 99)
+const HRP2Arm::ArmDataset original{
+    0x12345678u,             // Session token
+    42u,                     // Sequence
+    1000u,                   // Timestamp
+
+    {0.5f, -0.25f, 0.125f},  // Target position
+
+    {1, 0, 0, 0},            // Target orientation
+    {0, 1, 0, 0},            // Upper-arm orientation
+    {0, 0, 1, 0},            // Forearm orientation
+    {0, 0, 0, 1}             // Palm orientation
+};
+
+if (
+    !HRP2Arm::encode(frame, original) ||
+    frame.length != 99
+)
+{
+    return false;
+}
+
+// Verify the wire representation of 0.5f.
+
+if (
+    HRP2::read32(
+        frame.bytes +
+        HRP2::HEADER_SIZE +
+        HRP2Arm::POSITION_OFFSET
+    ) != 0x3F000000u
+)
+{
+    return false;
+}
+
+HRP2Arm::ArmDataset decoded{};
+
+if (!HRP2Arm::decode(frame, decoded))
+{
+    return false;
+}
+
+if (
+    decoded.sessionToken != original.sessionToken ||
+    decoded.sequence != original.sequence ||
+    decoded.timestampMs != original.timestampMs
+)
+{
+    return false;
+}
+
+for (size_t i = 0; i < 3; ++i)
+{
+    if (decoded.targetPosition[i] !=
+        original.targetPosition[i])
     {
         return false;
     }
+}
+
+for (size_t i = 0; i < 4; ++i)
+{
+    if (
+        decoded.targetOrientation[i] !=
+            original.targetOrientation[i] ||
+
+        decoded.upperArmOrientation[i] !=
+            original.upperArmOrientation[i] ||
+
+        decoded.forearmOrientation[i] !=
+            original.forearmOrientation[i] ||
+
+        decoded.palmOrientation[i] !=
+            original.palmOrientation[i]
+    )
+    {
+        return false;
+    }
+}
+
 
     // Verify the FINGER dataset allocation.
     uint8_t fingerPayload[HRP2::FINGER_PAYLOAD]{};
@@ -934,6 +1024,7 @@ bool runCommunicationProtocolSelfTest()
 // RTOS tasks
 // ============================================================
 
+
 void communicationTask(void*)
 {
     HubCommunication::initialize();
@@ -943,8 +1034,13 @@ void communicationTask(void*)
 
     while (true)
     {
+        // Receive and validate HRP2 frames.
         HubCommunication::serviceRx();
 
+        // Convert the latest ARM frame into a target.
+        processArmRxMailbox();
+
+        // Service outgoing HRP2 communication.
         HubCommunication::serviceTx();
 
         vTaskDelayUntil(
@@ -953,6 +1049,7 @@ void communicationTask(void*)
         );
     }
 }
+
 
 void safetyTask(void*)
 {
@@ -1432,6 +1529,75 @@ void diagnosticTask(void*)
             0
         );
 
+
+if (targetIsFresh(target, nowMs))
+{
+    Serial.println("--- ARM TARGET ---");
+
+    Serial.print("Session: ");
+    Serial.println(target.sessionToken);
+
+    Serial.print("Sequence: ");
+    Serial.println(target.sequence);
+
+    Serial.print("Target XYZ [mm]: ");
+
+    Serial.print(target.position.x * 1000.0f, 2);
+    Serial.print(", ");
+
+    Serial.print(target.position.y * 1000.0f, 2);
+    Serial.print(", ");
+
+    Serial.println(target.position.z * 1000.0f, 2);
+
+    Serial.print("Orientation [wxyz]: ");
+
+    Serial.print(target.orientation.w, 4);
+    Serial.print(", ");
+
+    Serial.print(target.orientation.x, 4);
+    Serial.print(", ");
+
+    Serial.print(target.orientation.y, 4);
+    Serial.print(", ");
+
+    Serial.println(target.orientation.z, 4);
+
+    Serial.print("Posture validity: 0b");
+
+    for (int bit = 2; bit >= 0; --bit)
+    {
+        Serial.print((target.postureValidMask >> bit) & 1u);
+    }
+
+    Serial.println();
+
+    Serial.print("Upper arm: ");
+    Serial.println(
+        target.postureValidMask &
+        Config::UPPER_ARM_VALID ? "VALID" : "N/A"
+    );
+
+    Serial.print("Forearm: ");
+    Serial.println(
+        target.postureValidMask &
+        Config::FOREARM_VALID ? "VALID" : "N/A"
+    );
+
+    Serial.print("Palm: ");
+    Serial.println(
+        target.postureValidMask &
+        Config::PALM_VALID ? "VALID" : "N/A"
+    );
+
+    Serial.println("------------------");
+}
+else
+{
+    Serial.println("ARM TARGET: unavailable or stale");
+}
+
+
         Serial.print("State: ");
         Serial.print(
             static_cast<uint8_t>(status.state)
@@ -1654,11 +1820,189 @@ if (Config::COMMUNICATION_TEST_MODE &&
     }
 }
 
+
+bool decodeArmQuaternion(
+    const float source[4],
+    Quaternion& output,
+    bool optional,
+    bool& available
+)
+{
+    available = false;
+    output = Quaternion{1, 0, 0, 0};
+
+    for (uint8_t i = 0; i < 4; ++i)
+    {
+        if (!isfinite(source[i]))
+        {
+            return false;
+        }
+    }
+
+    // All-zero quaternion represents unavailable
+    // optional posture information.
+    if (
+        source[0] == 0.0f &&
+        source[1] == 0.0f &&
+        source[2] == 0.0f &&
+        source[3] == 0.0f
+    )
+    {
+        return optional;
+    }
+
+    const float normSquared =
+        source[0] * source[0] +
+        source[1] * source[1] +
+        source[2] * source[2] +
+        source[3] * source[3];
+
+    if (
+        !isfinite(normSquared) ||
+        normSquared < 0.95f ||
+        normSquared > 1.05f
+    )
+    {
+        return false;
+    }
+
+    const float invNorm =
+        1.0f / sqrtf(normSquared);
+
+    output.w = source[0] * invNorm;
+    output.x = source[1] * invNorm;
+    output.y = source[2] * invNorm;
+    output.z = source[3] * invNorm;
+
+    available = true;
+
+    return true;
+}
+
+
+void processArmRxMailbox()
+{
+    HubRxFrame received{};
+
+    if (
+        xQueueReceive(
+            armRxMailbox,
+            &received,
+            0
+        ) != pdPASS
+    )
+    {
+        return;
+    }
+
+    HRP2Arm::ArmDataset data{};
+
+    if (!HRP2Arm::decode(received.frame, data))
+    {
+        return;
+    }
+
+    TargetPose target{};
+
+    // Cartesian position.
+    target.position = {
+        data.targetPosition[0],
+        data.targetPosition[1],
+        data.targetPosition[2]
+    };
+
+    bool available = false;
+
+    // Required end-effector orientation.
+    if (!decodeArmQuaternion(
+        data.targetOrientation,
+        target.orientation,
+        false,
+        available
+    ))
+    {
+        return;
+    }
+
+    // Optional upper-arm posture.
+    if (!decodeArmQuaternion(
+        data.upperArmOrientation,
+        target.upperArmOrientation,
+        true,
+        available
+    ))
+    {
+        return;
+    }
+
+    if (available)
+    {
+        target.postureValidMask |=
+            Config::UPPER_ARM_VALID;
+    }
+
+    // Optional forearm posture.
+    if (!decodeArmQuaternion(
+        data.forearmOrientation,
+        target.forearmOrientation,
+        true,
+        available
+    ))
+    {
+        return;
+    }
+
+    if (available)
+    {
+        target.postureValidMask |=
+            Config::FOREARM_VALID;
+    }
+
+    // Optional palm posture.
+    if (!decodeArmQuaternion(
+        data.palmOrientation,
+        target.palmOrientation,
+        true,
+        available
+    ))
+    {
+        return;
+    }
+
+    if (available)
+    {
+        target.postureValidMask |=
+            Config::PALM_VALID;
+    }
+
+    // Local movement parameters.
+    target.maximumLinearVelocity =
+        Config::TARGET_LINEAR_VELOCITY_M_S;
+
+    target.maximumAngularVelocity =
+        Config::TARGET_ANGULAR_VELOCITY_RAD_S;
+
+    // Stream metadata.
+    target.sessionToken = data.sessionToken;
+    target.sequence = data.sequence;
+    target.sourceTimestampMs = data.timestampMs;
+    target.receivedAtMs = received.receivedAtMs;
+
+    target.validityMs =
+        Config::MAX_TARGET_VALIDITY_MS;
+
+    target.valid = true;
+
+    publishTarget(target);
+}
+
+
+
 bool publishTarget(TargetPose target)
 {
-    // This function must have only one producer:
-    // the future communication task.
-    static bool havePreviousSequence = false;
+    // Single producer: communication task.
+    static bool haveSession = false;
+    static uint32_t activeSession = 0;
     static uint32_t previousSequence = 0;
 
     if (targetMailbox == nullptr)
@@ -1666,8 +2010,6 @@ bool publishTarget(TargetPose target)
         return false;
     }
 
-    // Always use the Teensy's clock for timeout enforcement.
-    target.receivedAtMs = millis();
     target.valid = true;
 
     if (!validateTargetFields(target))
@@ -1675,18 +2017,33 @@ bool publishTarget(TargetPose target)
         return false;
     }
 
-    /*
-     * Signed subtraction permits normal uint32_t wraparound
-     * while rejecting duplicate and older packets.
-     */
-    if (
-        havePreviousSequence &&
-        static_cast<int32_t>(
-            target.sequence - previousSequence
-        ) <= 0
-    )
+    // Reject expired targets using the Teensy's clock.
+    const uint32_t ageMs =
+        millis() - target.receivedAtMs;
+
+    if (ageMs > target.validityMs)
     {
         return false;
+    }
+
+    if (haveSession)
+    {
+        // Initial bench-test policy:
+        // Accept only the established producer session.
+        if (target.sessionToken != activeSession)
+        {
+            return false;
+        }
+
+        // Modular sequence comparison.
+        // Supports normal uint32_t rollover.
+        const uint32_t delta =
+            target.sequence - previousSequence;
+
+        if (delta == 0 || delta >= 0x80000000u)
+        {
+            return false;
+        }
     }
 
     if (
@@ -1699,12 +2056,14 @@ bool publishTarget(TargetPose target)
         return false;
     }
 
-    // Commit the sequence only after publication succeeds.
+    // Commit stream state only after successful publication.
+    activeSession = target.sessionToken;
     previousSequence = target.sequence;
-    havePreviousSequence = true;
+    haveSession = true;
 
     return true;
 }
+
 
 bool publishJointState(JointState state)
 {
