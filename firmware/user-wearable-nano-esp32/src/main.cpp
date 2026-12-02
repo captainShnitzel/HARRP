@@ -1196,7 +1196,7 @@ sendFingerDataset(flexSampleTimestampMs);
 now = millis();
 
   // ===== UNIFIED USB DEBUG =====
-  if (now - lastUsbPrint >= 1000) {
+  if (now - lastUsbPrint >= 3) {
     lastUsbPrint = now;
     printKinematicsDebug();
 
