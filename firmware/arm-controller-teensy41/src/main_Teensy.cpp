@@ -54,7 +54,7 @@ constexpr uint8_t COMMUNICATION_PRIORITY = 3;
 
 // Nano receiver-readiness input.
 // GPIO assignment has not yet been finalized.
-constexpr int NANO_READY_PIN = -1;
+constexpr int NANO_READY_PIN = 26;
 
 // Additional UART transmit buffer.
 constexpr size_t HUB_TX_BUFFER_SIZE = 512;
