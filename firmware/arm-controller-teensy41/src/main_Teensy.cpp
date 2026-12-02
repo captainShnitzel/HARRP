@@ -85,7 +85,7 @@ constexpr TickType_t MOTOR_PERIOD =
     pdMS_TO_TICKS(10);      // 100 Hz
 
 constexpr TickType_t DIAGNOSTIC_PERIOD =
-    pdMS_TO_TICKS(1000);    // 1 Hz
+    pdMS_TO_TICKS(3);    // 1 Hz
 
 // FreeRTOS stack depths are expressed in StackType_t units,
 // not bytes. On Teensy 4.1 this will normally mean 32-bit words.
