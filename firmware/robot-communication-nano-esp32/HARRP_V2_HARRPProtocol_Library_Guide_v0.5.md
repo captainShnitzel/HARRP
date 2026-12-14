@@ -1,12 +1,12 @@
 # HARRP V2 — `HARRPProtocol.h` Developer Guide
 
-**Revision:** 0.5  
-**Prepared:** 2026-11-27  
+**Revision:** 0.6 (existing filename retained for stable repository links)  
+**Prepared:** 2026-12-14  
 **Reference implementation:** `firmware/robot-communication-nano-esp32/src/HARRPProtocol.h`  
-**Implementation baseline:** `feature/esp32-comm-hub-v2`, initial Git commit `918fcd0` plus agreed 27 November dataset-range changes (new commit hash not supplied)  
+**Implementation baseline:** [`master @ f3cb2ef`](https://github.com/captainShnitzel/HARRP/commit/f3cb2effb2dc1c1fa1981bdc3481962dac1c9927)  
 **Companion specification:** [`HARRP_V2_Communication_Protocol.md`](HARRP_V2_Communication_Protocol.md)
 
-> **Status:** Updated handoff guide. It preserves the uploaded `HARRPProtocol.h` API and incorporates the agreed 27 November identifier-range changes. The latest committed header and full firmware build have not been independently verified. Arm/finger payload contents, sensor definitions, error-code assignments and endpoint restart policy may evolve. The *wire format and existing helper behavior* below are the current baseline.
+> **Status:** Source-verified against integrated master. The three `HARRPProtocol.h` copies are byte-identical; the core API and wire format have not changed. ARM and FINGER now have typed dataset helpers and defined application layouts; sensor schema, production error catalog and final endpoint restart policy remain open. No new build or physical test was performed in this documentation revision.
 
 ## 1. Purpose and scope
 
@@ -27,25 +27,24 @@ It **does not** open UART or UDP sockets, discover devices, choose where packets
 
 | Component | Use of the shared library | Additional responsibility outside the library |
 |---|---|---|
-| Wearable Nano ESP32 | Encode operator datasets; validate received feedback/errors | Produce targets; maintain its own session/sequence metadata |
+| Wearable Nano ESP32 | Encode ARM/FINGER with typed dataset helpers | Produce targets, maintain session/sequence; feedback receiving/decoding not implemented yet |
 | Robot-side Nano ESP32 | Validate received frames and forward complete bytes unchanged | Wi-Fi ↔ UART bridge, READY flow control, diagnostics/display |
-| Teensy 4.1 | Validate/consume arm frames; forward finger frames; encode reports when needed | Real-time arm control, safety, downstream palm routing |
-| Palm ESP32-S3 | Validate/consume finger frames; encode sensor/error frames | Finger control and sensor acquisition |
+| Teensy 4.1 | Validate/consume ARM, buffer FINGER, encode test SENSOR/ERROR | Real-time arm control, local target validity; downstream palm routing not implemented |
+| Palm ESP32-S3 | Future HRP2 consumer/producer; current firmware uses incompatible legacy UART packets | Finger control, actuator mapping and sensor acquisition |
 | NVIDIA Thor (future) | Encode/decode the same HRP2 wire format | Communication service separately from AI/planning components |
 
 **Design rule:** A forwarding controller should preserve the original complete valid frame, including its session, sequence, timestamp and CRC, rather than re-encoding or modifying it.
 
 ## 2. Where to find and include the header
 
-Initial repository location:
+Current repository locations (one identical core header per HRP2 PlatformIO project):
 
 ```text
 HARRP/
 └── firmware/
-    └── robot-communication-nano-esp32/
-        └── src/
-            ├── HARRPProtocol.h
-            └── main_nano_esp32_comm_hub_v2.cpp
+    ├── robot-communication-nano-esp32/src/HARRPProtocol.h
+    ├── arm-controller-teensy41/src/HARRPProtocol.h
+    └── user-wearable-nano-esp32/src/HARRPProtocol.h
 ```
 
 For code in the same `src` directory:
@@ -108,7 +107,7 @@ This metadata is **not part of the seven-byte common header**. The library verif
 | Sensor `0x02` | 12 | 0–244 | 12–256 | 23–267 B |
 | Error `0x03` | None | 1 | 1 | 12 B |
 
-The arm and finger sizes are **allocations**, not specifications of the actual float layout or mechanical units. Sensor fields are delegated to the student responsible for sensing and return data. Error numbers and their meaning remain open; the existing header only restricts the numeric code to `0..99`.
+The ARM and FINGER application layouts are now **defined** in `HARRPArmDataset.h` and `HARRPFingerDataset.h`. For exact offsets, units, command order, endpoint validation and current transport behavior, see Sections 5.2–5.3 of the [companion specification](HARRP_V2_Communication_Protocol.md). Sensor fields and production error meanings remain open; the header restricts errors to `0..99`.
 
 ## 4. Complete function reference — exact C++ calls, arguments and return values
 
@@ -557,7 +556,7 @@ CRC input: `48 52 50 32 03 01 00 2A`
 CRC numeric value: `0x34B311B1`  
 CRC on wire: `B1 11 B3 34`
 
-### Example B — Wrap 76 opaque arm-control bytes
+### Example B — Wrap 76 opaque arm-control bytes (low-level framing example)
 
 ```cpp
 #include "HARRPProtocol.h"
@@ -581,9 +580,47 @@ bool makeArmPacket(
 }
 ```
 
-This constructs a **99-byte** arm frame. The 76 application bytes remain opaque. The data producer must choose and maintain a session token and sequence counter; the library does not do so.
+This constructs a **99-byte** arm frame. The 76 application bytes remain opaque to the **core framing library**, but their actual layout is defined by `HRP2Arm::ArmDataset`. For real producers use the typed helper below; arbitrary bytes can pass core framing yet fail the Teensy's application checks.
 
-For fingers, the same pattern applies with `HRP2::FINGER`, `HRP2::FINGER_PAYLOAD`, and **24 application bytes**.
+For fingers the raw pattern applies with `HRP2::FINGER`, `HRP2::FINGER_PAYLOAD`, and **24 application bytes**, but prefer the typed helper.
+
+#### Typed ARM and FINGER serialization (current code)
+
+The project-specific helpers reuse the core library. For ARM, both wearable and Teensy carry the identical `HARRPArmDataset.h`; FINGER is currently defined in the wearable project. Example values below illustrate serialization only, not authorization to move.
+
+```cpp
+#include "HARRPArmDataset.h"
+#include "HARRPFingerDataset.h" // wearable or future endpoint with this header
+
+void example(uint32_t session, uint32_t seqA, uint32_t seqF, uint32_t sampleMs) {
+    HRP2Arm::ArmDataset arm{};
+    arm.sessionToken = session;
+    arm.sequence = seqA;
+    arm.timestampMs = sampleMs;
+    arm.targetPosition[0] = 0.4f; // x in metres; y/z default to zero
+    arm.targetOrientation[0] = 1.0f; // identity quaternion [w,x,y,z]
+    // All-zero optional posture quaternions indicate unavailable posture.
+    HRP2::Frame armFrame{};
+    bool armEncoded = HRP2Arm::encode(armFrame, arm);
+    HRP2Arm::ArmDataset armDecoded{};
+    bool armParsed = armEncoded && HRP2Arm::decode(armFrame, armDecoded);
+
+    HRP2Finger::FingerDataset fingers{};
+    fingers.sessionToken = session;
+    fingers.sequence = seqF;
+    fingers.timestampMs = sampleMs;
+    fingers.command[HRP2Finger::THUMB_FLEX] = 0.5f;
+    // Other commands default to 0.0 (open calibration endpoint).
+    HRP2::Frame fingerFrame{};
+    bool fingerEncoded = HRP2Finger::encode(fingerFrame, fingers);
+    HRP2Finger::FingerDataset fingerDecoded{};
+    bool fingerParsed = fingerEncoded && HRP2Finger::decode(fingerFrame, fingerDecoded);
+    (void)armParsed;
+    (void)fingerParsed;
+}
+```
+
+ARM helper checks framing/ID; Teensy applies finite/quaternion checks, local freshness and session/sequence acceptance separately. FINGER helper checks framing/ID and finite normalized values in [0, 1]. Neither helper implements routing, stream ordering or motion validation. The hub forwards unchanged without invoking either typed decoder. The current Teensy receives FINGER into a mailbox only. See the companion document for the 88-byte ARM and 36-byte FINGER payload offset tables.
 
 ### Example C — Validate a complete incoming frame
 
@@ -754,9 +791,9 @@ A successful run has no assertion failures. This verifies basic packet encoding 
 
 ## 9. Limitations, safety and integration notes
 
-1. **No streaming decoder in the library.** UART frame assembly and parser resynchronization are implemented separately in the hub; future controllers need equivalent transport integration.
+1. **No streaming decoder in the library.** UART frame assembly and parser resynchronization are implemented separately in the hub and Teensy. Future endpoints need equivalent transport integration.
 2. **No application parsing.** There are no float, quaternion, sensor or servo helpers. Opaque payloads are intentional.
-3. **No stream acceptance policy.** Session changes, sequence rollover and timestamp freshness are endpoint responsibilities. The precise restart-acceptance policy is still open.
+3. **No stream acceptance policy.** Session changes, sequence rollover and timestamp freshness are endpoint responsibilities. Teensy's current bench-test ARM consumer locks to its first accepted session, uses modular newer-sequence checks, and expires targets using 250 ms local arrival age. New session tokens require a Teensy restart in this baseline; the final restart/handoff policy remains open.
 4. **No guaranteed delivery.** The error dataset has no sequence or acknowledgment. CRC detects corruption of received frames but cannot identify every lost or duplicated event.
 5. **No command authorization or safety decision.** Actual motor controllers enforce local limits, safety conditions, and eventual emergency-stop rules.
 6. **No automatic support for reserved datasets.** New IDs require changes to `validateHeader()`, explicit hub routing and payload definitions, and appropriate integration tests. Do not pass IDs outside the byte range to `encode()`; its `uint8_t` argument cannot detect a value that has already been narrowed (for example, 256 converted to 0).
@@ -775,6 +812,7 @@ When updating `HARRPProtocol.h`, a contributor should update the matching protoc
 
 | Revision | Date | Description |
 |---|---|---|
+| 0.6 | 2026-12-14 | Verify against integrated master; document typed ARM/FINGER helpers and actual endpoint status. Preserve core API, examples and wire format; update restart-policy guidance. |
 | 0.5 | 2026-11-27 | Expand the allocation space to 256 IDs, classify all 252 unassigned values as `ReservedId`, retain the legacy `InvalidId` enum member, and extend smoke tests. No changes to existing packet layout, supported payload sizes or function signatures. |
 | 0.4 | 2026-11-15 | Added required prerequisites to the API chapter: full `Frame` definition, library-defined members versus programmer variables, packet-buffer ownership, transmitted versus in-memory fields, API symbol glossary, exact byte offsets, producer/receiver data provenance, and caller preconditions. No library implementation changes. |
 | 0.3 | 2026-11-15 | Reorganized the complete eight-function API as directly usable C++ calls with argument order, variable origin, argument types, return values, examples, bounds requirements and workflow quick-reference. No library implementation changes. |
