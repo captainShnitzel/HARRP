@@ -1,12 +1,12 @@
 # HARRP V2 — `HARRPProtocol.h` Developer Guide
 
-**Revision:** 0.6 (existing filename retained for stable repository links)  
-**Prepared:** 2026-12-14  
+**Revision:** 0.7 (existing filename retained for stable repository links)
+**Prepared:** 2026-12-16
 **Reference implementation:** `firmware/robot-communication-nano-esp32/src/HARRPProtocol.h`  
-**Implementation baseline:** [`master @ f3cb2ef`](https://github.com/captainShnitzel/HARRP/commit/f3cb2effb2dc1c1fa1981bdc3481962dac1c9927)  
+**Implementation baseline:** dual-client hub and palm link test on `master`.
 **Companion specification:** [`HARRP_V2_Communication_Protocol.md`](HARRP_V2_Communication_Protocol.md)
 
-> **Status:** Source-verified against integrated master. The three `HARRPProtocol.h` copies are byte-identical; the core API and wire format have not changed. ARM and FINGER now have typed dataset helpers and defined application layouts; sensor schema, production error catalog and final endpoint restart policy remain open. No new build or physical test was performed in this documentation revision.
+> **Status:** The three existing core headers are identical; the palm includes the hub copy. Core API, CRC and wire sizes are unchanged. Heartbeat routing and error 22 are defined in the companion specification. Board validation is pending.
 
 ## 1. Purpose and scope
 
@@ -28,16 +28,16 @@ It **does not** open UART or UDP sockets, discover devices, choose where packets
 | Component | Use of the shared library | Additional responsibility outside the library |
 |---|---|---|
 | Wearable Nano ESP32 | Encode ARM/FINGER with typed dataset helpers | Produce targets, maintain session/sequence; feedback receiving/decoding not implemented yet |
-| Robot-side Nano ESP32 | Validate received frames and forward complete bytes unchanged | Wi-Fi ↔ UART bridge, READY flow control, diagnostics/display |
-| Teensy 4.1 | Validate/consume ARM, buffer FINGER, encode test SENSOR/ERROR | Real-time arm control, local target validity; downstream palm routing not implemented |
-| Palm ESP32-S3 | Future HRP2 consumer/producer; current firmware uses incompatible legacy UART packets | Finger control, actuator mapping and sensor acquisition |
+| Robot-side Nano ESP32 | Validate and relay unchanged frames; encode link-loss error 22 | Wearable UDP 5005, palm UDP 5006, Teensy ARM UART, READY, diagnostics |
+| Teensy 4.1 | Validate/consume ARM, encode test SENSOR/ERROR | Real-time arm control and local target validity; FINGER no longer routed here |
+| Palm ESP32-S3 | Encode metadata-only SENSOR heartbeats, check incoming FINGER frames | [Wi-Fi link test](../hand-controller-esp32s3/README.md); no actuation |
 | NVIDIA Thor (future) | Encode/decode the same HRP2 wire format | Communication service separately from AI/planning components |
 
 **Design rule:** A forwarding controller should preserve the original complete valid frame, including its session, sequence, timestamp and CRC, rather than re-encoding or modifying it.
 
 ## 2. Where to find and include the header
 
-Current repository locations (one identical core header per HRP2 PlatformIO project):
+The palm build uses the hub header through its include path. The physical copies are:
 
 ```text
 HARRP/
@@ -620,7 +620,7 @@ void example(uint32_t session, uint32_t seqA, uint32_t seqF, uint32_t sampleMs) 
 }
 ```
 
-ARM helper checks framing/ID; Teensy applies finite/quaternion checks, local freshness and session/sequence acceptance separately. FINGER helper checks framing/ID and finite normalized values in [0, 1]. Neither helper implements routing, stream ordering or motion validation. The hub forwards unchanged without invoking either typed decoder. The current Teensy receives FINGER into a mailbox only. See the companion document for the 88-byte ARM and 36-byte FINGER payload offset tables.
+ARM helper checks framing/ID; Teensy applies finite/quaternion checks, local freshness and session/sequence acceptance separately. FINGER helper checks framing/ID and finite normalized values in [0, 1]. Neither helper implements routing, stream ordering or motion validation. The hub forwards unchanged without invoking either typed decoder. The hub forwards FINGER directly to the palm, which checks framing but does not act on values. See the companion document for the 88-byte ARM and 36-byte FINGER payload offset tables.
 
 ### Example C — Validate a complete incoming frame
 
@@ -812,6 +812,7 @@ When updating `HARRPProtocol.h`, a contributor should update the matching protoc
 
 | Revision | Date | Description |
 |---|---|---|
+| 0.7 | 2026-12-16 | Document the palm link test and new Nano routing. No core API or wire changes. |
 | 0.6 | 2026-12-14 | Verify against integrated master; document typed ARM/FINGER helpers and actual endpoint status. Preserve core API, examples and wire format; update restart-policy guidance. |
 | 0.5 | 2026-11-27 | Expand the allocation space to 256 IDs, classify all 252 unassigned values as `ReservedId`, retain the legacy `InvalidId` enum member, and extend smoke tests. No changes to existing packet layout, supported payload sizes or function signatures. |
 | 0.4 | 2026-11-15 | Added required prerequisites to the API chapter: full `Frame` definition, library-defined members versus programmer variables, packet-buffer ownership, transmitted versus in-memory fields, API symbol glossary, exact byte offsets, producer/receiver data provenance, and caller preconditions. No library implementation changes. |
