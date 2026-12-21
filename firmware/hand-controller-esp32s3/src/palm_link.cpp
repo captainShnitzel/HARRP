@@ -3,6 +3,9 @@
 #include <WiFi.h>
 #include <WiFiUdp.h>
 #include <esp_random.h>
+#ifndef HARRP_PALM_GREEN_LED_PIN
+#include <esp32-hal-rgb-led.h>
+#endif
 #include <atomic>
 #include <cerrno>
 #include "HARRPNetwork.h"
@@ -13,15 +16,42 @@ using namespace HARRPNetwork;
 constexpr uint32_t WIFI_RETRY_MS = 5000;
 constexpr uint32_t UDP_RETRY_MS = 500;
 constexpr uint32_t REPORT_MS = 1000;
+constexpr uint32_t LED_HALF_PERIOD_MS = 500;
 constexpr uint8_t RX_BUDGET = 4;
 
 WiFiUDP udp;
 IPAddress localIp, hubIp;
 std::atomic<bool> lostStation{false};
-bool online = false, bound = false, receivedFinger = false;
+bool online = false, bound = false, fingerRecent = false;
+bool greenOn = false;
 uint32_t session = 0, sequence = 0;
 uint32_t lastJoin = 0, lastBind = 0, lastBeat = 0, lastReport = 0, lastFinger = 0;
 uint32_t heartbeats = 0, fingers = 0, rejected = 0, socketErrors = 0;
+
+void setGreen(bool on) {
+#ifdef HARRP_PALM_GREEN_LED_PIN
+  digitalWrite(HARRP_PALM_GREEN_LED_PIN, on ? HIGH : LOW);
+#else
+  // Standalone palm board marked RGB@IO48. V1 wiring uses GPIO48 for MUX S2.
+  constexpr uint8_t RGB_PIN = 48;
+  neopixelWrite(RGB_PIN, 0, on ? 16 : 0, 0);
+#endif
+  greenOn = on;
+}
+
+void updateStatusLed(uint32_t now) {
+  static bool blinking = false;
+  static uint32_t lastToggle = 0;
+  const bool waiting = online && !fingerRecent;
+  bool next = online;
+  if (waiting) {
+    if (blinking && uint32_t(now - lastToggle) < LED_HALF_PERIOD_MS) return;
+    lastToggle = now;
+    next = !greenOn; // Start on when joining, off when traffic stops.
+  }
+  blinking = waiting;
+  if (next != greenOn) setGreen(next);
+}
 
 void onWifiEvent(WiFiEvent_t event) {
   if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) lostStation.store(true);
@@ -36,7 +66,7 @@ void join(uint32_t now) {
 void closeSocket() {
   udp.stop();
   bound = false;
-  receivedFinger = false;
+  fingerRecent = false;
 }
 
 void socketFailure(uint32_t now) {
@@ -128,26 +158,33 @@ void receiveFingerTraffic(uint32_t now) {
     }
     ++fingers;
     lastFinger = now;
-    receivedFinger = true;
+    fingerRecent = true;
   }
 }
 
 void service(uint32_t now) {
-  if (!maintainLink(now)) return;
-  sendHeartbeat(now);
-  if (bound) receiveFingerTraffic(now);
+  if (maintainLink(now)) {
+    sendHeartbeat(now);
+    if (bound) receiveFingerTraffic(now);
+  }
+  if (uint32_t(now - lastFinger) >= LINK_ACTIVITY_MS) fingerRecent = false;
+  updateStatusLed(now);
+
   if (!bound || uint32_t(now - lastReport) < REPORT_MS) return;
   lastReport = now;
-  const bool recent = receivedFinger && uint32_t(now - lastFinger) < LINK_ACTIVITY_MS;
   Serial.printf("PALM wifi=UP rssi=%lddBm heartbeat_tx=%lu finger_rx=%lu "
                 "finger_recent=%u rejected=%lu udp_errors=%lu\n",
                 (long)WiFi.RSSI(), (unsigned long)heartbeats, (unsigned long)fingers,
-                unsigned(recent), (unsigned long)rejected, (unsigned long)socketErrors);
+                unsigned(fingerRecent), (unsigned long)rejected, (unsigned long)socketErrors);
 }
 } // namespace Palm
 
 void setup() {
   Serial.begin(115200);
+#ifdef HARRP_PALM_GREEN_LED_PIN
+  pinMode(HARRP_PALM_GREEN_LED_PIN, OUTPUT);
+#endif
+  Palm::setGreen(false);
   WiFi.persistent(false);
   WiFi.onEvent(Palm::onWifiEvent);
   WiFi.mode(WIFI_STA);

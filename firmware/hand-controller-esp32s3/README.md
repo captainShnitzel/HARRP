@@ -6,6 +6,29 @@ The original `src/main-robot hand.cpp` is preserved in the separate
 `legacy-hand-v1` environment; that program can move hardware. Keep motor
 power isolated during communication tests.
 
+## Green connection LED
+
+| Indicator | Meaning |
+| --- | --- |
+| Off | No Wi-Fi connection with a DHCP address and gateway. |
+| Blinking (500 ms on, 500 ms off) | Connected, but waiting for valid finger data. |
+| Solid green | A valid HRP2 FINGER frame arrived from the hub in the last second (`finger_recent=1`). |
+
+The default `esp32-s3-devkitc-1` build uses the onboard RGB LED marked
+`RGB@IO48`, not the red power LED. **Do not use this build if GPIO48 is
+wired to the V1 multiplexer (S2).**
+
+For a separate green LED on the palm, select `palm-external-led` instead.
+This link-test build leaves GPIO48 alone. With power off, verify GPIO1 is
+free, then connect GPIO1 through a 470 Ω resistor to the LED anode and
+connect the cathode to GND. No external supply is needed.
+
+To check the indicator, start the hub and palm alone (blinking), then
+start the wearable's FINGER stream (solid). Stop the stream while keeping
+Wi-Fi up: the LED should resume blinking after one second. Turn the hub
+off: the LED goes dark when the palm detects disconnection. Outgoing palm
+heartbeats and rejected packets do not count as received data.
+
 ## One-time Wi-Fi configuration
 
 From the repository root, in PowerShell:
@@ -29,8 +52,9 @@ A missing or empty password stops the build rather than starting an open AP.
    Do **not** upload to the Nano through PlatformIO.
 2. Open this hand project in PlatformIO, keeping its sibling hub directory
    in place. The S3 uses the hub's network and HRP2 headers directly.
-   Build with `pio run -e esp32-s3-devkitc-1`, select the **palm** board for
-   flashing and open its UART serial monitor at 115200 baud.
+   Build with `pio run -e esp32-s3-devkitc-1` (onboard RGB) or
+   `pio run -e palm-external-led` (separate LED). Flash that environment
+   to the **palm** board and open its UART serial monitor at 115200 baud.
 3. Start the hub and palm alone. The palm joins `robot` via DHCP, binds
    UDP 5006 and sends a valid 23-byte HRP2 SENSOR every 200 ms to its gateway.
    Only the 12-byte session/sequence/timestamp metadata is present. No sensor
