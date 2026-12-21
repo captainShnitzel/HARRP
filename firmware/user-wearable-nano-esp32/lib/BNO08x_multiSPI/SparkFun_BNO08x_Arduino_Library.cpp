@@ -121,6 +121,12 @@ boolean BNO08x::begin(uint8_t deviceAddress, TwoWire &wirePort, int8_t user_INTP
     return _init();
 }
 
+// Keep this out of the header: an older SPI driver does not timestamp
+// frames and must not silently link against the wearable's freshness check.
+void BNO08x::startTimedSpiPolling() {
+  _pollSpi = true;
+}
+
 //Initializes the sensor with basic settings using SPI
 //Returns false if sensor is not detected
 boolean BNO08x::beginSPI(uint8_t user_CSPin, uint8_t user_INTPin, uint8_t user_RSTPin, uint32_t spiPortSpeed, SPIClass &spiPort)

@@ -11,6 +11,14 @@ When the sibling source directory is accessible it can use the hub's local
 `HARRPSecrets.h`. For an Arduino IDE sketch, copy that header alongside
 `main.cpp`. Do not commit the filled header. No hub or palm update is needed.
 
+## Mixed driver versions
+
+Update `main.cpp`, `BNO08x_MultiSPI.h` and
+`SparkFun_BNO08x_Arduino_Library.cpp` together from the same `src/` revision.
+A missing `startTimedSpiPolling` member indicates an old header; an undefined
+reference indicates an old or missing driver implementation. Refresh the
+sketch files and rebuild rather than bypassing the sample freshness check.
+
 ## Bench check
 
 Keep actuator power isolated. Start the hub and palm, then power the wearable.

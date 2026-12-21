@@ -171,7 +171,7 @@ public:
     bool _pollSpi = false;
     uint16_t _pendingSpiLength = 0;
     uint32_t _spiHeaderMs = 0;
-    void startSpiPolling() { _pollSpi = true; }
+    void startTimedSpiPolling();
     bool spiReportReady() const { return !_pendingSpiLength && digitalRead(_intPin) == LOW; }
     uint32_t spiSampleMs() const { return _spiHeaderMs; }
 

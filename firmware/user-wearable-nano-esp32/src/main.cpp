@@ -465,7 +465,7 @@ void sendFingerDataset(uint32_t sampleTimestampMs)
 void startPolling(BNO08x& imu, ImuPoll& poll, const char* name) {
   poll.needsReport = !configureAtBoot(imu, name);
   imu.wasReset(); // Consume the initial power-on notification.
-  imu.startSpiPolling();
+  imu.startTimedSpiPolling();
 }
 
 void handleImu(BNO08x& imu, bool detected, ImuPoll& poll, Quat& sample) {
