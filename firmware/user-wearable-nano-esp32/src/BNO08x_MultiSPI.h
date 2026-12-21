@@ -166,6 +166,15 @@ public:
     int8_t _intPin = -1;
     int8_t _resetPin = -1;
 
+    // Opt in after the blocking power-on handshake. Each sensor can have
+    // its own in-progress two-part SPI read on the shared bus.
+    bool _pollSpi = false;
+    uint16_t _pendingSpiLength = 0;
+    uint32_t _spiHeaderMs = 0;
+    void startSpiPolling() { _pollSpi = true; }
+    bool spiReportReady() const { return !_pendingSpiLength && digitalRead(_intPin) == LOW; }
+    uint32_t spiSampleMs() const { return _spiHeaderMs; }
+
     sh2_SensorValue_t sensorValue;
     sh2_SensorValue_t *_sensorValuePtr = nullptr;
 

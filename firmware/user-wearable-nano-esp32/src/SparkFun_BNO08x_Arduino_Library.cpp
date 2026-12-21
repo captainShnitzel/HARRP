@@ -125,6 +125,8 @@ boolean BNO08x::begin(uint8_t deviceAddress, TwoWire &wirePort, int8_t user_INTP
 //Returns false if sensor is not detected
 boolean BNO08x::beginSPI(uint8_t user_CSPin, uint8_t user_INTPin, uint8_t user_RSTPin, uint32_t spiPortSpeed, SPIClass &spiPort)
 {
+    _pollSpi = false;
+    _pendingSpiLength = 0;
 	//Get user settings
 	_spiPort = &spiPort;
 	_spiPortSpeed = spiPortSpeed;
@@ -815,8 +817,7 @@ float BNO08x::qToFloat(int16_t fixedPointValue, uint8_t qPoint)
 //Sends the packet to enable the rotation vector
 bool BNO08x::enableRotationVector(uint16_t timeBetweenReports)
 {
-	timeBetweenReports  = timeBetweenReports * 1000; // ms to us
-	return enableReport(SH2_ROTATION_VECTOR, timeBetweenReports);
+	return enableReport(SH2_ROTATION_VECTOR, uint32_t(timeBetweenReports) * 1000u);
 }
 
 //Sends the packet to enable the geomagnetic rotation vector
@@ -1142,6 +1143,7 @@ bool BNO08x::getSensorEvent() {
  */
 bool BNO08x::enableReport(sh2_SensorId_t sensorId, uint32_t interval_us,
                           uint32_t sensorSpecific) {
+  if (_pendingSpiLength != 0) return false; // Finish the outstanding read first.
   static sh2_SensorConfig_t config;
 
   config.changeSensitivityEnabled = false;
@@ -1487,6 +1489,9 @@ static int spihal_open(sh2_Hal_t *self) {
 
 static bool hal_wait_for_int(sh2_Hal_t *self) {
   BNO08x *imu = ownerFromHal(self);
+  // During streaming a high INT simply means "not yet". Never wait or
+  // pulse the reset line shared with the other two IMUs.
+  if (imu->_pollSpi) return digitalRead(imu->_intPin) == LOW;
   for (int i = 0; i < 500; i++) {
     if (!digitalRead(imu->_intPin))
       return true;
@@ -1502,38 +1507,35 @@ static void spihal_close(sh2_Hal_t *self) {
 
 static int spihal_read(sh2_Hal_t *self, uint8_t *pBuffer, unsigned len,
                        uint32_t *t_us) {
-  (void)t_us;
-  uint16_t packet_size = 0;
+  BNO08x *imu = ownerFromHal(self);
+  if (len < 4) return 0;
+  if (imu->_pendingSpiLength == 0) {
+    if (!hal_wait_for_int(self) || !spi_read(self, pBuffer, 4, 0x00)) return 0;
+    uint16_t length = (pBuffer[0] | (uint16_t(pBuffer[1]) << 8)) & 0x7fff;
+    if (length < 4 || length > len) return 0;
+    imu->_spiHeaderMs = millis();
+    imu->_pendingSpiLength = length;
+  }
 
+  // The second INT may arrive on a later loop pass. Do not read another
+  // header or use any bytes from the first transfer as sensor data.
   if (!hal_wait_for_int(self)) {
+    if (!imu->_pollSpi) imu->_pendingSpiLength = 0;
     return 0;
   }
-
-  if (!spi_read(self, pBuffer, 4, 0x00)) {
-    return 0;
-  }
-
-  packet_size = (uint16_t)pBuffer[0] | (uint16_t)pBuffer[1] << 8;
-  packet_size &= ~0x8000;
-
-  if (packet_size > len) {
-    return 0;
-  }
-
-  if (!hal_wait_for_int(self)) {
-    return 0;
-  }
-
-  if (!spi_read(self, pBuffer, packet_size, 0x00)) {
-    return 0;
-  }
-
-  return packet_size;
+  const uint16_t length = imu->_pendingSpiLength;
+  imu->_pendingSpiLength = 0;
+  if (length > len || !spi_read(self, pBuffer, length, 0x00)) return 0;
+  const uint16_t actual = (pBuffer[0] | (uint16_t(pBuffer[1]) << 8)) & 0x7fff;
+  if (actual != length) return 0;
+  *t_us = imu->_spiHeaderMs * 1000u;
+  return length;
 }
 
 static int spihal_write(sh2_Hal_t *self, uint8_t *pBuffer, unsigned len) {
-  if (!hal_wait_for_int(self)) {
-    return 0;
+  if (ownerFromHal(self)->_pendingSpiLength || !hal_wait_for_int(self)) {
+    // A zero write makes SHTP retry in place forever. Let the caller retry.
+    return SH2_ERR_IO;
   }
 
   spi_write(self, pBuffer, len);

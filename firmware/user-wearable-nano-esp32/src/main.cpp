@@ -4,6 +4,18 @@
 #include <WiFi.h>
 #include <WiFiUdp.h>
 #include <esp_system.h>
+#include <atomic>
+
+// The IDE sketch can carry a local copy; a repository build can reuse the hub's.
+#ifndef HARRP_ROBOT_WIFI_PASSWORD
+#if __has_include("HARRPSecrets.h")
+#include "HARRPSecrets.h"
+#elif __has_include("../../robot-communication-nano-esp32/src/HARRPSecrets.h")
+#include "../../robot-communication-nano-esp32/src/HARRPSecrets.h"
+#else
+#error "Copy the hub's local HARRPSecrets.h alongside the wearable sketch."
+#endif
+#endif
 
 #include "HARRPProtocol.h"
 #include "HARRPArmDataset.h"
@@ -170,25 +182,28 @@ float applyDeadband(float value, float deadband) {
   return value;
 }
 
-void readFlexSensors() {
-  for (int i = 0; i < NUM_FINGERS; i++) {
-    float rawV = readMuxVoltage(FLEX_MUX_CH[i]);
-    float filtV = flexKalman[i].update(rawV);
-    float cmd = voltageToFlexCommand(filtV, FLEX_OPEN_V[i], FLEX_CLOSED_V[i]);
-
-    cmd = applyDeadband(cmd, 0.03f);
-
-    flexVoltageRaw[i] = rawV;
-    flexVoltageFiltered[i] = filtV;
-    flexCommand[i] = cmd;
-  }
+// One channel per pass keeps all three 5 ms IMU streams serviced during
+// the 6 x 8 ADC conversions. Only transmit after a complete scan.
+bool sampleNextFlexChannel() {
+  static int i = 0;
+  const float rawV = readMuxVoltage(FLEX_MUX_CH[i]);
+  const float filtV = flexKalman[i].update(rawV);
+  const float cmd = voltageToFlexCommand(filtV, FLEX_OPEN_V[i], FLEX_CLOSED_V[i]);
+  flexVoltageRaw[i] = rawV;
+  flexVoltageFiltered[i] = filtV;
+  flexCommand[i] = applyDeadband(cmd, 0.03f);
+  if (++i < NUM_FINGERS) return false;
+  i = 0;
+  return true;
 }
 
 // =========================
 // Wi-Fi config
 // =========================
 const char* WIFI_SSID = "robot";
-const char* WIFI_PASS = "12345678";
+constexpr char WIFI_PASS[] = HARRP_ROBOT_WIFI_PASSWORD;
+static_assert(sizeof(WIFI_PASS) >= 9 && sizeof(WIFI_PASS) <= 64,
+              "Set an 8-63 byte robot password in HARRPSecrets.h");
 IPAddress ROBOT_IP(192, 168, 4, 1);
 const uint16_t ROBOT_PORT = 5005;
 
@@ -200,7 +215,8 @@ WiFiUDP udp;
 static constexpr uint32_t ARM_TX_PERIOD_MS = 10;
 static constexpr uint32_t FINGER_TX_PERIOD_MS = 10;
 
-static constexpr uint32_t WIFI_CHECK_PERIOD_MS = 500;
+static constexpr uint32_t UDP_BIND_RETRY_MS = 500;
+static constexpr uint8_t UDP_FAILURE_LIMIT = 3;
 static constexpr uint32_t WIFI_RETRY_PERIOD_MS = 2000;
 
 // Producer session
@@ -219,6 +235,12 @@ static uint32_t armTxCount = 0;
 static uint32_t fingerTxCount = 0;
 static uint32_t txErrorCount = 0;
 static uint32_t encodeErrorCount = 0;
+static uint32_t udpRestarts = 0, bindErrors = 0, wifiLosses = 0;
+static uint32_t imuResets = 0, reportRetries = 0, maxLoopGapMs = 0;
+static uint8_t consecutiveTxFailures = 0;
+static uint32_t lastJoinMs = 0, lastBindMs = 0;
+static IPAddress boundIp;
+static std::atomic<bool> lostStation{false};
 // =========================
 // Status flags
 // =========================
@@ -230,9 +252,9 @@ bool wifi_ok = false;
 // =========================
 // Timing
 // =========================
-static uint32_t lastPrint = 0;
-static uint32_t lastFlash = 0;
-
+static constexpr uint32_t USB_REPORT_MS = 1000;
+static constexpr uint16_t ROTATION_PERIOD_MS = 5; // enableRotationVector takes ms, not Hz.
+static constexpr uint32_t REPORT_RETRY_MS = 250;
 static uint32_t lastUsbPrint = 0;
 
 const uint32_t IMU_SPI_SPEED = 3000000;
@@ -258,6 +280,7 @@ Quat q3 = {0, 0, 0, 0, false, 0};
 static constexpr uint32_t MAX_IMU_AGE_MS = 150;
 
 static bool kinematicsReady = false;
+static const char* calibrationResult = "Send c to calibrate.";
 
 static bool armPoseAvailable = false;
 
@@ -272,7 +295,14 @@ static UserKinematics::Pose lastArmPose{};
 // =========================
 // IMU setup helper
 // =========================
-bool setReports(BNO08x &imu, const char *name) {
+struct ImuPoll {
+  bool needsReport = false;
+  uint32_t lastAttempt = 0;
+};
+ImuPoll poll1, poll2, poll3;
+
+// Only used before the network starts. No delays in runtime reconfiguration.
+bool configureAtBoot(BNO08x &imu, const char *name) {
   Serial.print("Setting reports for ");
   Serial.println(name);
 
@@ -284,7 +314,7 @@ bool setReports(BNO08x &imu, const char *name) {
     imu.getSensorEvent();
     delay(100);
 
-    bool ok = imu.enableRotationVector(200);
+    bool ok = imu.enableRotationVector(ROTATION_PERIOD_MS);
     delay(200);
 
     if (ok) {
@@ -300,151 +330,83 @@ bool setReports(BNO08x &imu, const char *name) {
 }
 
 // =========================
-// Wi-Fi setup
+// Wi-Fi and UDP lifecycle
 // =========================
-bool wifiInit(uint32_t timeoutMs = 8000) {
-  WiFi.mode(WIFI_STA);
+void onWifiEvent(WiFiEvent_t event) {
+  // Arduino dispatches this callback from another task. Only loop() owns UDP.
+  if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) lostStation.store(true);
+}
+
+void joinRobot() {
+  lastJoinMs = millis();
   WiFi.begin(WIFI_SSID, WIFI_PASS);
+}
 
-  Serial.print("WiFi connecting");
-  uint32_t start = millis();
+void wifiInit() {
+  WiFi.persistent(false);
+  WiFi.onEvent(onWifiEvent);
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  lastBindMs = millis() - UDP_BIND_RETRY_MS;
+  joinRobot();
+}
 
-  while (WiFi.status() != WL_CONNECTED && (millis() - start) < timeoutMs) {
-    delay(250);
-    Serial.print(".");
+void closeUdp() {
+  udp.stop();
+  wifi_ok = false;
+  consecutiveTxFailures = 0;
+}
+
+void serviceWiFi() {
+  const uint32_t now = millis();
+  const bool lost = lostStation.exchange(false);
+  const bool connected = WiFi.status() == WL_CONNECTED;
+  const IPAddress ip = connected ? WiFi.localIP() : IPAddress();
+  if (lost) ++wifiLosses;
+  if (wifi_ok && (lost || !connected || !(ip == boundIp))) {
+    closeUdp();
+    lastBindMs = now - UDP_BIND_RETRY_MS;
   }
+  if (!connected) {
+    if (uint32_t(now - lastJoinMs) >= WIFI_RETRY_PERIOD_MS) joinRobot();
+    return;
+  }
+  if (wifi_ok || !uint32_t(ip) || uint32_t(now - lastBindMs) < UDP_BIND_RETRY_MS)
+    return;
 
-  if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("\nWiFi timeout, continuing without network");
+  lastBindMs = now;
+  if (udp.begin(ROBOT_PORT) != 1) {
+    ++bindErrors;
+    udp.stop();
+    return;
+  }
+  boundIp = ip;
+  wifi_ok = true;
+  consecutiveTxFailures = 0;
+}
+
+bool sendHRP2Frame(const HRP2::Frame& frame) {
+  if (!wifi_ok || WiFi.status() != WL_CONNECTED) return false;
+  if (HRP2::validate(frame.bytes, frame.length) != HRP2::Validation::Valid) {
+    ++encodeErrorCount;
     return false;
   }
 
-  Serial.println("\nWiFi connected.");
-  Serial.print("User IP: ");
-  Serial.println(WiFi.localIP());
-
-  if (udp.begin(ROBOT_PORT) != 1)
-{
-    Serial.println("UDP initialization failed.");
-    return false;
-}
-
-Serial.println("UDP ready.");
-
-return true;
-}
-
-
-void serviceWiFi()
-{
-    static uint32_t lastWifiCheck = 0;
-    static uint32_t lastReconnectAttempt = 0;
-
-    uint32_t now = millis();
-
-    bool connected =
-        WiFi.status() == WL_CONNECTED;
-
-    if (!connected && wifi_ok)
-    {
-        udp.stop();
-
-        wifi_ok = false;
-
-        Serial.println("[WiFi] Connection lost.");
-    }
-
-    if (
-        uint32_t(now - lastWifiCheck) <
-        WIFI_CHECK_PERIOD_MS
-    )
-    {
-        return;
-    }
-
-    lastWifiCheck = now;
-
-    if (connected)
-    {
-        if (!wifi_ok)
-        {
-            udp.stop();
-
-            wifi_ok =
-                udp.begin(ROBOT_PORT) == 1;
-
-            if (wifi_ok)
-            {
-                Serial.println(
-                    "[WiFi] UDP connection restored."
-                );
-            }
-        }
-
-        return;
-    }
-
-    if (
-        uint32_t(now - lastReconnectAttempt) <
-        WIFI_RETRY_PERIOD_MS
-    )
-    {
-        return;
-    }
-
-    lastReconnectAttempt = now;
-
-    Serial.println("[WiFi] Reconnecting...");
-
-    WiFi.disconnect();
-
-    WiFi.begin(WIFI_SSID, WIFI_PASS);
-}
-
-
-bool sendHRP2Frame(const HRP2::Frame& frame)
-{
-    if (!wifi_ok)
-    {
-        return false;
-    }
-
-    if (WiFi.status() != WL_CONNECTED)
-    {
-        return false;
-    }
-
-    if (
-        HRP2::validate(frame.bytes, frame.length) !=
-        HRP2::Validation::Valid
-    )
-    {
-        ++encodeErrorCount;
-        return false;
-    }
-
-    if (udp.beginPacket(ROBOT_IP, ROBOT_PORT) != 1)
-    {
-        ++txErrorCount;
-        return false;
-    }
-
-    size_t written = udp.write(
-        frame.bytes,
-        frame.length
-    );
-
-    bool sent = udp.endPacket() == 1;
-
-    if (written != frame.length || !sent)
-    {
-        ++txErrorCount;
-        return false;
-    }
-
+  // Never send a partial frame. A successful local send is not an ACK.
+  if (udp.beginPacket(ROBOT_IP, ROBOT_PORT) == 1 &&
+      udp.write(frame.bytes, frame.length) == frame.length &&
+      udp.endPacket() == 1) {
+    consecutiveTxFailures = 0;
     return true;
+  }
+  ++txErrorCount;
+  if (++consecutiveTxFailures >= UDP_FAILURE_LIMIT) {
+    ++udpRestarts;
+    closeUdp();
+    lastBindMs = millis(); // retry on the same port, without cycling the radio
+  }
+  return false; // Never queue a movement target for later replay.
 }
-
 
 void sendFingerDataset(uint32_t sampleTimestampMs)
 {
@@ -498,76 +460,53 @@ void sendFingerDataset(uint32_t sampleTimestampMs)
 
 
 // =========================
-// Read one IMU and send one packet
+// Poll one IMU without waiting for either SPI interrupt.
 // =========================
-
-void handleImu(
-    BNO08x& imu,
-    bool imu_ok,
-    const char* name,
-    Quat& sample
-)
-{
-    if (!imu_ok)
-    {
-        sample.valid = false;
-        return;
-    }
-
-    if (imu.wasReset())
-{
-    q1.valid = false;
-    q2.valid = false;
-    q3.valid = false;
-
-    UserKinematics::invalidateCalibration();
-
-    armPoseAvailable = false;
-    armSamplesTransmitted = false;
-
-    Serial.println(
-        "ARM calibration invalidated by IMU reset."
-    );
-        Serial.print(name);
-
-        Serial.println(
-            " was reset; re-enabling reports..."
-        );
-
-        if (!setReports(imu, name))
-        {
-            Serial.print(name);
-
-            Serial.println(
-                " report re-enable failed."
-            );
-
-            return;
-        }
-    }
-
-    if (
-        imu.getSensorEvent() &&
-        imu.getSensorEventID() ==
-        SENSOR_REPORTID_ROTATION_VECTOR
-    )
-    {
-        sample.w = imu.getQuatReal();
-        sample.x = imu.getQuatI();
-        sample.y = imu.getQuatJ();
-        sample.z = imu.getQuatK();
-
-        sample.timestampMs = millis();
-
-        sample.valid =
-            isfinite(sample.w) &&
-            isfinite(sample.x) &&
-            isfinite(sample.y) &&
-            isfinite(sample.z);
-    }
+void startPolling(BNO08x& imu, ImuPoll& poll, const char* name) {
+  poll.needsReport = !configureAtBoot(imu, name);
+  imu.wasReset(); // Consume the initial power-on notification.
+  imu.startSpiPolling();
 }
 
+void handleImu(BNO08x& imu, bool detected, ImuPoll& poll, Quat& sample) {
+  if (!detected) return;
+  const uint32_t now = millis();
+  if (poll.needsReport && uint32_t(now - poll.lastAttempt) >= REPORT_RETRY_MS &&
+      imu.spiReportReady()) {
+    poll.lastAttempt = now;
+    ++reportRetries;
+    poll.needsReport = !imu.enableRotationVector(ROTATION_PERIOD_MS);
+  }
 
+  const bool gotSample = imu.getSensorEvent();
+  // Check after servicing SH-2 so a reset in this very packet invalidates
+  // all three samples before calibration or an ARM transmit can run.
+  if (imu.wasReset()) {
+    ++imuResets;
+    q1.valid = q2.valid = q3.valid = false;
+    UserKinematics::invalidateCalibration();
+    calibrationResult = "IMU reset: ARM disabled. Send c after recovery.";
+    armPoseAvailable = false;
+    armSamplesTransmitted = false;
+    poll.needsReport = true;
+    poll.lastAttempt = now - REPORT_RETRY_MS;
+    return;
+  }
+
+  if (uint32_t(now - sample.timestampMs) > MAX_IMU_AGE_MS) sample.valid = false;
+  if (poll.needsReport || !gotSample ||
+      imu.getSensorEventID() != SENSOR_REPORTID_ROTATION_VECTOR) return;
+
+  sample.w = imu.getQuatReal();
+  sample.x = imu.getQuatI();
+  sample.y = imu.getQuatJ();
+  sample.z = imu.getQuatK();
+  // A long gap between the two SPI interrupts must not freshen old data.
+  sample.timestampMs = imu.spiSampleMs();
+  sample.valid = uint32_t(millis() - sample.timestampMs) <= MAX_IMU_AGE_MS &&
+                 isfinite(sample.w) && isfinite(sample.x) &&
+                 isfinite(sample.y) && isfinite(sample.z);
+}
 
 // ============================================================
 // IMU measurement freshness
@@ -617,9 +556,7 @@ bool calibrateArm()
 {
     if (!kinematicsReady)
     {
-        Serial.println(
-            "Calibration refused: FK self-test failed."
-        );
+        calibrationResult = "Calibration refused: FK self-test failed.";
 
         return false;
     }
@@ -628,9 +565,7 @@ bool calibrateArm()
 
     if (!allImuSamplesFresh(now))
     {
-        Serial.println(
-            "Calibration refused: stale IMU data."
-        );
+        calibrationResult = "Calibration refused: stale IMU data.";
 
         return false;
     }
@@ -644,11 +579,7 @@ bool calibrateArm()
     armPoseAvailable = false;
     armSamplesTransmitted = false;
 
-    Serial.println(
-        success
-            ? "ARM calibration successful."
-            : "ARM calibration failed."
-    );
+    calibrationResult = success ? "ARM calibration successful." : "ARM calibration failed.";
 
     return success;
 }
@@ -659,7 +590,7 @@ bool calibrateArm()
 
 void serviceCalibration()
 {
-    while (Serial.available())
+    for (uint8_t i = 0; i < 8 && Serial.available() > 0; ++i)
     {
         int command = Serial.read();
 
@@ -848,56 +779,56 @@ void sendArmDataset()
 }
 
 
-void printFlexDebug() {
-  Serial.println("Finger readings:");
+void printFlexDebug(Print& out) {
+  out.println("Finger readings:");
 
   for (int i = 0; i < NUM_FINGERS; i++) {
-    Serial.print(i);
-    Serial.print(" raw=");
-    Serial.print(flexVoltageRaw[i], 3);
-    Serial.print("V filtered=");
-    Serial.print(flexVoltageFiltered[i], 3);
-    Serial.print("V command=");
-    Serial.println(flexCommand[i], 3);
+    out.print(i);
+    out.print(" raw=");
+    out.print(flexVoltageRaw[i], 3);
+    out.print("V filtered=");
+    out.print(flexVoltageFiltered[i], 3);
+    out.print("V command=");
+    out.println(flexCommand[i], 3);
   }
 
-  Serial.println();
+  out.println();
 }
 
 
-void printKinematicsDebug()
+void printKinematicsDebug(Print& out)
 {
     constexpr float RAD_TO_DEG_F =
         57.29577951308232f;
 
-    Serial.println();
-    Serial.println("===== ARM KINEMATICS =====");
+    out.println();
+    out.println("===== ARM KINEMATICS =====");
 
-    Serial.print("Self-test: ");
-    Serial.println(
+    out.print("Self-test: ");
+    out.println(
         kinematicsReady ? "PASS" : "FAIL"
     );
 
-    Serial.print("Calibrated: ");
-    Serial.println(
+    out.print("Calibrated: ");
+    out.println(
         UserKinematics::isCalibrated()
             ? "YES"
             : "NO"
     );
 
-    Serial.print("IMU data fresh: ");
-    Serial.println(
+    out.print("IMU data fresh: ");
+    out.println(
         allImuSamplesFresh(millis())
             ? "YES"
             : "NO"
     );
 
-    Serial.print("FK errors: ");
-    Serial.println(fkErrorCount);
+    out.print("FK errors: ");
+    out.println(fkErrorCount);
 
     if (!armPoseAvailable)
     {
-        Serial.println("TCP: unavailable");
+        out.println("TCP: unavailable");
 
         return;
     }
@@ -906,78 +837,144 @@ void printKinematicsDebug()
 
     // Cartesian target.
 
-    Serial.print("Last TX TCP [mm]: ");
+    out.print("Last TX TCP [mm]: ");
 
-    Serial.print(pose.position.x * 1000.0f, 2);
-    Serial.print(", ");
+    out.print(pose.position.x * 1000.0f, 2);
+    out.print(", ");
 
-    Serial.print(pose.position.y * 1000.0f, 2);
-    Serial.print(", ");
+    out.print(pose.position.y * 1000.0f, 2);
+    out.print(", ");
 
-    Serial.println(pose.position.z * 1000.0f, 2);
+    out.println(pose.position.z * 1000.0f, 2);
 
     // Target orientation.
 
-    Serial.print("TCP quaternion: ");
+    out.print("TCP quaternion: ");
 
-    Serial.print(pose.orientation.w, 4);
-    Serial.print(", ");
+    out.print(pose.orientation.w, 4);
+    out.print(", ");
 
-    Serial.print(pose.orientation.x, 4);
-    Serial.print(", ");
+    out.print(pose.orientation.x, 4);
+    out.print(", ");
 
-    Serial.print(pose.orientation.y, 4);
-    Serial.print(", ");
+    out.print(pose.orientation.y, 4);
+    out.print(", ");
 
-    Serial.println(pose.orientation.z, 4);
+    out.println(pose.orientation.z, 4);
 
     // Reconstructed wrist angles.
 
-    Serial.print("Q5 [deg]: ");
-    Serial.println(
+    out.print("Q5 [deg]: ");
+    out.println(
         pose.wrist.q5 * RAD_TO_DEG_F,
         2
     );
 
-    Serial.print("Q6 [deg]: ");
-    Serial.println(
+    out.print("Q6 [deg]: ");
+    out.println(
         pose.wrist.q6 * RAD_TO_DEG_F,
         2
     );
 
-    Serial.print("Q7 [deg]: ");
-    Serial.println(
+    out.print("Q7 [deg]: ");
+    out.println(
         pose.wrist.q7 * RAD_TO_DEG_F,
         2
     );
 
     // First wrist rotation centre.
 
-    Serial.print("Q6 position [mm]: ");
+    out.print("Q6 position [mm]: ");
 
-    Serial.print(pose.q6Position.x * 1000.0f, 2);
-    Serial.print(", ");
+    out.print(pose.q6Position.x * 1000.0f, 2);
+    out.print(", ");
 
-    Serial.print(pose.q6Position.y * 1000.0f, 2);
-    Serial.print(", ");
+    out.print(pose.q6Position.y * 1000.0f, 2);
+    out.print(", ");
 
-    Serial.println(pose.q6Position.z * 1000.0f, 2);
+    out.println(pose.q6Position.z * 1000.0f, 2);
 
     // Second wrist rotation centre.
 
-    Serial.print("Q7 position [mm]: ");
+    out.print("Q7 position [mm]: ");
 
-    Serial.print(pose.q7Position.x * 1000.0f, 2);
-    Serial.print(", ");
+    out.print(pose.q7Position.x * 1000.0f, 2);
+    out.print(", ");
 
-    Serial.print(pose.q7Position.y * 1000.0f, 2);
-    Serial.print(", ");
+    out.print(pose.q7Position.y * 1000.0f, 2);
+    out.print(", ");
 
-    Serial.println(pose.q7Position.z * 1000.0f, 2);
+    out.println(pose.q7Position.z * 1000.0f, 2);
 
-    Serial.println("==========================");
+    out.println("==========================");
 }
 
+
+// Format one bounded snapshot per second, only with a monitor attached.
+// Never wait for the host to drain a full USB transmit buffer.
+struct UsbReport : public Print {
+  uint8_t bytes[2048];
+  size_t used = 0, offset = 0;
+
+  size_t write(uint8_t c) override {
+    if (used >= sizeof(bytes)) return 0;
+    bytes[used++] = c;
+    return 1;
+  }
+} usbReport;
+
+void printImu(Print& out, const char* label, const Quat& q) {
+  out.print(label);
+  if (!q.valid) {
+    out.println("stale");
+    return;
+  }
+  out.print(q.w, 3); out.print(", ");
+  out.print(q.x, 3); out.print(", ");
+  out.print(q.y, 3); out.print(", ");
+  out.println(q.z, 3);
+}
+
+void formatReport(Print& out) {
+  out.println("===== HRP2 COMMUNICATION =====");
+  out.print("Session: "); out.println(sessionToken);
+  out.print("UDP ready: "); out.println(wifi_ok ? "YES" : "NO");
+  out.print("ARM TX: "); out.println(armTxCount);
+  out.print("FINGER TX: "); out.println(fingerTxCount);
+  out.print("TX errors: "); out.println(txErrorCount);
+  out.print("Encoding errors: "); out.println(encodeErrorCount);
+  out.print("WiFi losses: "); out.println(wifiLosses);
+  out.print("UDP restarts: "); out.println(udpRestarts);
+  out.print("Bind errors: "); out.println(bindErrors);
+  out.print("IMU resets: "); out.println(imuResets);
+  out.print("Report retries: "); out.println(reportRetries);
+  out.print("Max loop gap ms: "); out.println(maxLoopGapMs);
+  out.println(calibrationResult);
+  printImu(out, "q1: ", q1);
+  printImu(out, "q2: ", q2);
+  printImu(out, "q3: ", q3);
+  printKinematicsDebug(out);
+  printFlexDebug(out);
+}
+
+void serviceUsbReport(uint32_t now) {
+  if (!Serial) {
+    usbReport.offset = usbReport.used = 0;
+    return;
+  }
+  if (usbReport.offset == usbReport.used) {
+    if (uint32_t(now - lastUsbPrint) < USB_REPORT_MS) return;
+    lastUsbPrint = now;
+    usbReport.offset = usbReport.used = 0;
+    formatReport(usbReport);
+  }
+  const int available = Serial.availableForWrite();
+  if (available <= 0) return;
+  size_t count = usbReport.used - usbReport.offset;
+  if (count > size_t(available)) count = size_t(available);
+  if (count > 96) count = 96;
+  usbReport.offset += Serial.write(usbReport.bytes + usbReport.offset, count);
+}
 
 // =========================
 // Arduino setup
@@ -989,6 +986,9 @@ void setup() {
 
   delay(2000);
   Serial.begin(2000000);
+#if ARDUINO_USB_CDC_ON_BOOT
+  Serial.setTxTimeoutMs(0);
+#endif
   delay(1000);
 
   Serial.println("BOOT START");
@@ -1043,27 +1043,27 @@ if (imu_ok3) {
 
 delay(500);
 
-imu1.getSensorEvent();
+if (imu_ok1) imu1.getSensorEvent();
 delay(150);
-imu2.getSensorEvent();
+if (imu_ok2) imu2.getSensorEvent();
 delay(150);
-imu3.getSensorEvent();
+if (imu_ok3) imu3.getSensorEvent();
 delay(300);
 
 if (imu_ok1) {
-  imu_ok1 = setReports(imu1, "IMU1");
+  startPolling(imu1, poll1, "IMU1");
 }
 
 delay(300);
 
 if (imu_ok2) {
-  imu_ok2 = setReports(imu2, "IMU2");
+  startPolling(imu2, poll2, "IMU2");
 }
 
 delay(300);
 
 if (imu_ok3) {
-  imu_ok3 = setReports(imu3, "IMU3");
+  startPolling(imu3, poll3, "IMU3");
 }
 
 delay(500);
@@ -1079,7 +1079,7 @@ while (sessionToken == 0);
 Serial.print("HRP2 session: ");
 Serial.println(sessionToken);
 
-  wifi_ok = wifiInit();
+  wifiInit();
 
   setupMuxPins();
 
@@ -1128,24 +1128,27 @@ else
 // Arduino loop
 // =========================
 void loop() {
-  uint32_t now = millis();
+  const uint32_t start = millis();
+  static uint32_t previousStart = start;
+  const uint32_t gap = start - previousStart;
+  if (gap > maxLoopGapMs) maxLoopGapMs = gap;
+  previousStart = start;
 
-  handleImu(imu1, imu_ok1, "IMU1", q1);
-  handleImu(imu2, imu_ok2, "IMU2", q2);
-  handleImu(imu3, imu_ok3, "IMU3", q3);
+  handleImu(imu1, imu_ok1, poll1, q1);
+  handleImu(imu2, imu_ok2, poll2, q2);
+  handleImu(imu3, imu_ok3, poll3, q3);
 
   // ===== WIFI RECONNECT MANAGER =====
   serviceWiFi();
 
-bool wifiConnected = wifi_ok;
-
-now = millis();
+  const bool wifiConnected = wifi_ok;
+  const uint32_t now = millis();
 
   // ===== LED STATE MACHINE =====
   static uint32_t lastBlink = 0;
   static bool ledState = false;
 
-  bool imuError = !(imu_ok1 && imu_ok2 && imu_ok3);
+  const bool imuError = !allImuSamplesFresh(now);
 
   if (imuError) {
     if (now - lastBlink >= 300) {
@@ -1173,96 +1176,11 @@ now = millis();
     digitalWrite(ledBlue, HIGH);
   }
 
-  // Acquire and process flex measurements.
+  const bool scanComplete = sampleNextFlexChannel();
+  const uint32_t flexSampleTimestampMs = millis();
+  serviceCalibration();
+  sendArmDataset();
+  if (scanComplete) sendFingerDataset(flexSampleTimestampMs);
 
-readFlexSensors();
-
-uint32_t flexSampleTimestampMs = millis();
-
-// Process USB calibration commands.
-
-serviceCalibration();
-
-// Generate and transmit Cartesian ARM target.
-
-sendArmDataset();
-
-// Transmit independent FINGER dataset.
-
-sendFingerDataset(flexSampleTimestampMs);
-
-// Refresh diagnostic time.
-
-now = millis();
-
-  // ===== UNIFIED USB DEBUG =====
-  if (now - lastUsbPrint >= 3) {
-    lastUsbPrint = now;
-    printKinematicsDebug();
-
-    Serial.println();
-Serial.println("===== HRP2 COMMUNICATION =====");
-
-Serial.print("Session: ");
-Serial.println(sessionToken);
-
-Serial.print("UDP ready: ");
-Serial.println(wifi_ok ? "YES" : "NO");
-
-Serial.print("ARM TX: ");
-Serial.println(armTxCount);
-
-Serial.print("FINGER TX: ");
-Serial.println(fingerTxCount);
-
-Serial.print("TX errors: ");
-Serial.println(txErrorCount);
-
-Serial.print("Encoding errors: ");
-Serial.println(encodeErrorCount);
-
-Serial.println("==============================");
-
-    Serial.print("[IMU] ");
-
-    Serial.print("1:");
-    Serial.print(q1.valid ? "OK " : "NO ");
-
-    Serial.print("| 2:");
-    Serial.print(q2.valid ? "OK " : "NO ");
-
-    Serial.print("| 3:");
-    Serial.print(q3.valid ? "OK " : "NO ");
-
-    Serial.print(" || ");
-
-    if (q1.valid) {
-      Serial.print("q1(");
-      Serial.print(q1.w,3); Serial.print(",");
-      Serial.print(q1.x,3); Serial.print(",");
-      Serial.print(q1.y,3); Serial.print(",");
-      Serial.print(q1.z,3); Serial.print(") ");
-    }
-
-    if (q2.valid) {
-      Serial.print("q2(");
-      Serial.print(q2.w,3); Serial.print(",");
-      Serial.print(q2.x,3); Serial.print(",");
-      Serial.print(q2.y,3); Serial.print(",");
-      Serial.print(q2.z,3); Serial.print(") ");
-    }
-
-    if (q3.valid) {
-      Serial.print("q3(");
-      Serial.print(q3.w,3); Serial.print(",");
-      Serial.print(q3.x,3); Serial.print(",");
-      Serial.print(q3.y,3); Serial.print(",");
-      Serial.print(q3.z,3); Serial.print(") ");
-    }
-
-    Serial.println();
-    printFlexDebug();
-  }
-
-  //delay(1);
+  serviceUsbReport(millis());
 }
