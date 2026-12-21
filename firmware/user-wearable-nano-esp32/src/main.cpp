@@ -995,53 +995,32 @@ void setup() {
 
   SPI.begin(13, 12, 11);
 
-pinMode(BNO08X_CS1, OUTPUT);
-pinMode(BNO08X_CS2, OUTPUT);
-pinMode(BNO08X_CS3, OUTPUT);
-pinMode(BNO08X_RST, OUTPUT);
-digitalWrite(BNO08X_RST, LOW);
-delay(20);
-digitalWrite(BNO08X_RST, HIGH);
-delay(200);
-digitalWrite(BNO08X_CS1, HIGH);
-digitalWrite(BNO08X_CS2, HIGH);
-digitalWrite(BNO08X_CS3, HIGH);
+  // As on the bench, deselect every SPI device before releasing shared reset.
+  const uint8_t csPins[] = {BNO08X_CS1, BNO08X_CS2, BNO08X_CS3};
+  for (uint8_t cs : csPins) {
+    pinMode(cs, OUTPUT);
+    digitalWrite(cs, HIGH);
+  }
+  pinMode(BNO08X_RST, OUTPUT);
+  digitalWrite(BNO08X_RST, LOW);
+  delay(20);
+  digitalWrite(BNO08X_RST, HIGH);
+  delay(900);
 
-  delay(500);
+  Serial.println("Starting IMU1");
+  imu_ok1 = imu1.beginSPI(BNO08X_CS1, BNO08X_INT1, BNO08X_RST, IMU_SPI_SPEED);
+  Serial.println(imu_ok1 ? "IMU1 detected." : "IMU1 not detected. Continuing without IMU1.");
+  delay(300);
 
-digitalWrite(BNO08X_CS1, HIGH);
-digitalWrite(BNO08X_CS2, HIGH);
-digitalWrite(BNO08X_CS3, HIGH);
-delay(200);
+  Serial.println("Starting IMU2");
+  imu_ok2 = imu2.beginSPI(BNO08X_CS2, BNO08X_INT2, BNO08X_RST, IMU_SPI_SPEED);
+  Serial.println(imu_ok2 ? "IMU2 detected." : "IMU2 not detected. Continuing without IMU2.");
+  delay(300);
 
-imu_ok1 = imu1.beginSPI(BNO08X_CS1, BNO08X_INT1, BNO08X_RST, IMU_SPI_SPEED);
-delay(300);
-
-imu_ok2 = imu2.beginSPI(BNO08X_CS2, BNO08X_INT2, BNO08X_RST, IMU_SPI_SPEED);
-delay(300);
-
-imu_ok3 = imu3.beginSPI(BNO08X_CS3, BNO08X_INT3, BNO08X_RST, IMU_SPI_SPEED);
-delay(500);
-
-if (imu_ok1) {
-  Serial.println("IMU1 detected.");
-} else {
-  Serial.println("IMU1 not detected. Continuing without IMU1.");
-}
-
-if (imu_ok2) {
-  Serial.println("IMU2 detected.");
-} else {
-  Serial.println("IMU2 not detected. Continuing without IMU2.");
-}
-
-if (imu_ok3) {
-  Serial.println("IMU3 detected.");
-} else {
-  Serial.println("IMU3 not detected. Continuing without IMU3.");
-}
-
-delay(500);
+  Serial.println("Starting IMU3");
+  imu_ok3 = imu3.beginSPI(BNO08X_CS3, BNO08X_INT3, BNO08X_RST, IMU_SPI_SPEED);
+  Serial.println(imu_ok3 ? "IMU3 detected." : "IMU3 not detected. Continuing without IMU3.");
+  delay(1000);
 
 if (imu_ok1) imu1.getSensorEvent();
 delay(150);

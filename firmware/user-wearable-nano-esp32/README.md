@@ -13,11 +13,20 @@ When the sibling source directory is accessible it can use the hub's local
 
 ## Mixed driver versions
 
-Update `main.cpp`, `BNO08x_MultiSPI.h` and
-`SparkFun_BNO08x_Arduino_Library.cpp` together from the same `src/` revision.
+Refresh the complete `src/` directory, including `main.cpp`, `BNO08x_MultiSPI.h`,
+`SparkFun_BNO08x_Arduino_Library.cpp` and `sh2.c`, from the same revision.
 A missing `startTimedSpiPolling` member indicates an old header; an undefined
 reference indicates an old or missing driver implementation. Refresh the
 sketch files and rebuild rather than bypassing the sample freshness check.
+
+## IMU startup
+
+Use the full wearable sketch, not the offline IMU bench sketch. Each
+`Starting IMU` line identifies the sensor being probed. `ID first: 0` means
+the first product-ID request succeeded. On an SPI I/O error (`ID first: -4`),
+the driver services the next startup packet and retries once. `ID retry: 0`
+means detection recovered. The SH-2 product-ID response timeout is 1.5 s.
+This boot retry is separate from the runtime `Report retries` counter.
 
 ## Bench check
 

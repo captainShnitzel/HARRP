@@ -1089,15 +1089,31 @@ bool BNO08x::_init(int32_t sensor_id) {
 
   _sh2 = sh2_open_ctx(&_halCtx.hal, hal_callback, this);
   if (_sh2 == nullptr) {
+    Serial.println("  FAIL: no SH-2 reset-complete handshake");
     return false;
   }
 
   memset(&prodIds, 0, sizeof(prodIds));
-  if (sh2_getProdIds_ctx(_sh2, &prodIds) != SH2_OK) {
+  int idStatus = sh2_getProdIds_ctx(_sh2, &prodIds);
+  Serial.print("  ID first: "); Serial.println(idStatus);
+  if (idStatus == SH2_ERR_IO && _spiPort && !_pollSpi) {
+    // The boot HAL may just have reset the chip on an INT timeout.
+    // Service the next startup packet, then retry once. Never spin in TX.
+    sh2_service_ctx(_sh2);
+    memset(&prodIds, 0, sizeof(prodIds));
+    idStatus = sh2_getProdIds_ctx(_sh2, &prodIds);
+    Serial.print("  ID retry: "); Serial.println(idStatus);
+  }
+  if (idStatus != SH2_OK) {
+    Serial.println("  FAIL: product ID");
+    sh2_close_ctx(_sh2);
+    _sh2 = nullptr;
     return false;
   }
-
   if (sh2_setSensorCallback_ctx(_sh2, sensorHandler, this) != SH2_OK) {
+    Serial.println("  FAIL: sensor callback");
+    sh2_close_ctx(_sh2);
+    _sh2 = nullptr;
     return false;
   }
 

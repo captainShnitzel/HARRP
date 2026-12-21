@@ -760,6 +760,7 @@ static void getProdIdRx(sh2_t *pSh2, const uint8_t *payload, uint16_t len)
 }
 
 const sh2_Op_t getProdIdOp = {
+    .timeout_us = 1500000u, // Bound a missing product-ID response at boot.
     .start = getProdIdStart,
     .rx = getProdIdRx,
 };
